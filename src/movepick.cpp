@@ -126,7 +126,7 @@ void MovePicker::score() {
 
   // Janggi never gates new pieces: skip the otherwise redundant gate-history
   // memory access on every sorted move. Preserve generic behavior elsewhere.
-  const bool janggi = pos.material_counting() == JANGGI_MATERIAL;
+  const bool janggi = use_janggi_history(pos);
 
   for (auto& m : *this)
       if constexpr (Type == CAPTURES)
@@ -137,10 +137,10 @@ void MovePicker::score() {
       else if constexpr (Type == QUIETS)
           m.value =      (*mainHistory)[pos.side_to_move()][from_to(m)]
                    +     (janggi ? 0 : (*gateHistory)[pos.side_to_move()][gating_square(m)])
-                   + 2 * (*continuationHistory[0])[history_slot(pos.moved_piece(m))][to_sq(m)]
-                   +     (*continuationHistory[1])[history_slot(pos.moved_piece(m))][to_sq(m)]
-                   +     (*continuationHistory[3])[history_slot(pos.moved_piece(m))][to_sq(m)]
-                   +     (*continuationHistory[5])[history_slot(pos.moved_piece(m))][to_sq(m)]
+                   + 2 * (*continuationHistory[0])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
+                   +     (*continuationHistory[1])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
+                   +     (*continuationHistory[3])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
+                   +     (*continuationHistory[5])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
                    + (ply < MAX_LPH ? std::min(4, depth / 3) * (*lowPlyHistory)[ply][from_to(m)] : 0);
 
       else // Type == EVASIONS
@@ -150,7 +150,7 @@ void MovePicker::score() {
                        - Value(type_of(pos.moved_piece(m)));
           else
               m.value =      (*mainHistory)[pos.side_to_move()][from_to(m)]
-                       + 2 * (*continuationHistory[0])[history_slot(pos.moved_piece(m))][to_sq(m)]
+                       + 2 * (*continuationHistory[0])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
                        - (1 << 28);
       }
 }

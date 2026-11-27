@@ -291,6 +291,11 @@ namespace {
 
     assert(Pt != KING && Pt != PAWN);
 
+    constexpr PieceSet JanggiPieceTypes = piece_set(ROOK) | piece_set(SOLDIER)
+                                        | piece_set(WAZIR) | piece_set(KING)
+                                        | piece_set(JANGGI_CANNON) | piece_set(HORSE)
+                                        | piece_set(JANGGI_ELEPHANT);
+    const bool janggi = pos.piece_types() == JanggiPieceTypes;
     Bitboard bb = pos.pieces(Us, Pt);
 
     while (bb)
@@ -298,7 +303,7 @@ namespace {
         Square from = pop_lsb(bb);
 
         Bitboard attacks = pos.attacks_from(Us, Pt, from);
-        Bitboard quiets = pos.moves_from(Us, Pt, from);
+        Bitboard quiets = janggi ? attacks : pos.moves_from(Us, Pt, from);
         Bitboard b = (  (attacks & pos.pieces())
                        | (quiets & ~pos.pieces()));
         Bitboard b1 = b & target;
@@ -442,7 +447,8 @@ namespace {
         }
 
         // Workaround for passing: Execute a non-move with any piece
-        if (pos.pass(Us) && !pos.count<KING>(Us) && pos.pieces(Us))
+        if (Type != CAPTURES && Type != QUIET_CHECKS
+            && pos.pass(Us) && !pos.count<KING>(Us) && pos.pieces(Us))
             *moveList++ = make<SPECIAL>(lsb(pos.pieces(Us)), lsb(pos.pieces(Us)));
 
         //if "wall or move", generate walling action with null move
@@ -461,7 +467,7 @@ namespace {
             moveList = make_move_and_gating<NORMAL>(pos, moveList, Us, ksq, pop_lsb(b));
 
         // Passing move by king
-        if (pos.pass(Us))
+        if (Type != CAPTURES && Type != QUIET_CHECKS && pos.pass(Us))
             *moveList++ = make<SPECIAL>(ksq, ksq);
 
         if ((Type == QUIETS || Type == NON_EVASIONS) && pos.can_castle(Us & ANY_CASTLING))
@@ -492,8 +498,29 @@ ExtMove* generate(const Position& pos, ExtMove* moveList) {
 
   Color us = pos.side_to_move();
 
-  return us == WHITE ? generate_all<WHITE, Type>(pos, moveList)
-                     : generate_all<BLACK, Type>(pos, moveList);
+  ExtMove* end = us == WHITE ? generate_all<WHITE, Type>(pos, moveList)
+                             : generate_all<BLACK, Type>(pos, moveList);
+
+  // Janggi checkSquares is deliberately a geometric superset for Horse,
+  // Elephant, Cannon and palace-diagonal moves. Keep only real checks here;
+  // otherwise qsearch could treat a blocked pseudo-check as a checking move.
+  if constexpr (Type == QUIET_CHECKS)
+  {
+      constexpr PieceSet JanggiPieceTypes = piece_set(ROOK) | piece_set(SOLDIER)
+                                          | piece_set(WAZIR) | piece_set(KING)
+                                          | piece_set(JANGGI_CANNON) | piece_set(HORSE)
+                                          | piece_set(JANGGI_ELEPHANT);
+      if (pos.piece_types() == JanggiPieceTypes)
+      {
+          ExtMove* filtered = moveList;
+          for (ExtMove* cur = moveList; cur != end; ++cur)
+              if (pos.gives_check(cur->move))
+                  *filtered++ = *cur;
+          return filtered;
+      }
+  }
+
+  return end;
 }
 
 // Explicit template instantiations

@@ -113,7 +113,7 @@ namespace {
   Value value_to_tt(Value v, int ply);
   Value value_from_tt(Value v, int ply, int r50c);
   void update_pv(Move* pv, Move move, Move* childPv);
-  void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus);
+  void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus, bool janggi);
   void update_quiet_stats(const Position& pos, Stack* ss, Move move, int bonus, int depth);
   void update_all_stats(const Position& pos, Stack* ss, Move bestMove, Value bestValue, Value beta, Square prevSq,
                         Move* quietsSearched, int quietCount, Move* capturesSearched, int captureCount, Depth depth);
@@ -704,6 +704,7 @@ namespace {
     Color us           = pos.side_to_move();
     // Applies only to Janggi material-scoring variants; preserve other game behavior.
     const bool janggiSearch = pos.material_counting() == JANGGI_MATERIAL;
+    const bool janggiHistory = use_janggi_history(pos);
     moveCount          = captureCount = quietCount = ss->moveCount = 0;
     bestValue          = -VALUE_INFINITE;
     maxValue           = VALUE_INFINITE;
@@ -799,7 +800,7 @@ namespace {
 
                 // Extra penalty for early quiet moves of the previous ply
                 if ((ss-1)->moveCount <= 2 && !priorCapture && prevSq != SQ_NONE)
-                    update_continuation_histories(ss-1, pos.piece_on(prevSq), prevSq, -stat_bonus(depth + 1));
+                    update_continuation_histories(ss-1, pos.piece_on(prevSq), prevSq, -stat_bonus(depth + 1), janggiHistory);
             }
             // Penalty for a quiet ttMove that fails low
             else if (!pos.capture_or_promotion(ttMove))
@@ -808,7 +809,7 @@ namespace {
                 thisThread->mainHistory[us][from_to(ttMove)] << penalty;
                 if (pos.walling())
                     thisThread->gateHistory[us][gating_square(ttMove)] << penalty;
-                update_continuation_histories(ss, pos.moved_piece(ttMove), to_sq(ttMove), penalty);
+                update_continuation_histories(ss, pos.moved_piece(ttMove), to_sq(ttMove), penalty, janggiHistory);
             }
         }
 
@@ -1032,7 +1033,7 @@ namespace {
                 ss->currentMove = move;
                 ss->continuationHistory = &thisThread->continuationHistory[ss->inCheck]
                                                                           [captureOrPromotion]
-                                                                          [history_slot(pos.moved_piece(move))]
+                                                                          [history_slot(pos.moved_piece(move), janggiHistory)]
                                                                           [to_sq(move)];
 
                 pos.do_move(move, st);
@@ -1187,8 +1188,8 @@ moves_loop: // When in check, search starts from here
           {
               // Continuation history based pruning (~20 Elo)
               if (   lmrDepth < 5
-                  && (*contHist[0])[history_slot(movedPiece)][to_sq(move)] < CounterMovePruneThreshold
-                  && (*contHist[1])[history_slot(movedPiece)][to_sq(move)] < CounterMovePruneThreshold)
+                  && (*contHist[0])[history_slot(movedPiece, janggiHistory)][to_sq(move)] < CounterMovePruneThreshold
+                  && (*contHist[1])[history_slot(movedPiece, janggiHistory)][to_sq(move)] < CounterMovePruneThreshold)
                   continue;
 
               // Futility pruning: parent node (~5 Elo)
@@ -1197,10 +1198,10 @@ moves_loop: // When in check, search starts from here
                   && !pos.extinction_single_piece()
                   && ss->staticEval + (174 + 157 * lmrDepth + (janggiSearch ? 80 : 0))
                                       * (1 + pos.check_counting()) <= alpha
-                  &&  (*contHist[0])[history_slot(movedPiece)][to_sq(move)]
-                    + (*contHist[1])[history_slot(movedPiece)][to_sq(move)]
-                    + (*contHist[3])[history_slot(movedPiece)][to_sq(move)]
-                    + (*contHist[5])[history_slot(movedPiece)][to_sq(move)] / 3 < 28255)
+                  &&  (*contHist[0])[history_slot(movedPiece, janggiHistory)][to_sq(move)]
+                    + (*contHist[1])[history_slot(movedPiece, janggiHistory)][to_sq(move)]
+                    + (*contHist[3])[history_slot(movedPiece, janggiHistory)][to_sq(move)]
+                    + (*contHist[5])[history_slot(movedPiece, janggiHistory)][to_sq(move)] / 3 < 28255)
                   continue;
 
               // Prune moves with negative SEE (~20 Elo)
@@ -1293,7 +1294,7 @@ moves_loop: // When in check, search starts from here
       ss->currentMove = move;
       ss->continuationHistory = &thisThread->continuationHistory[ss->inCheck]
                                                                 [captureOrPromotion]
-                                                                [history_slot(movedPiece)]
+                                                                [history_slot(movedPiece, janggiHistory)]
                                                                 [to_sq(move)];
 
       // Step 15. Make the move
@@ -1351,9 +1352,9 @@ moves_loop: // When in check, search starts from here
 
               ss->statScore =  thisThread->mainHistory[us][from_to(move)]
                              + (pos.walling() ? thisThread->gateHistory[us][gating_square(move)] * 2 : 0)
-                             + (*contHist[0])[history_slot(movedPiece)][to_sq(move)]
-                             + (*contHist[1])[history_slot(movedPiece)][to_sq(move)]
-                             + (*contHist[3])[history_slot(movedPiece)][to_sq(move)]
+                             + (*contHist[0])[history_slot(movedPiece, janggiHistory)][to_sq(move)]
+                             + (*contHist[1])[history_slot(movedPiece, janggiHistory)][to_sq(move)]
+                             + (*contHist[3])[history_slot(movedPiece, janggiHistory)][to_sq(move)]
                              - 4923;
 
               // Decrease/increase reduction for moves with a good/bad history (~30 Elo)
@@ -1379,7 +1380,7 @@ moves_loop: // When in check, search starts from here
                                                     1, maxNextDepth);
               value = -search<NonPV>(pos, ss+1, -(alpha+1), -alpha, researchDepth, !cutNode);
               if (!captureOrPromotion)
-                  update_continuation_histories(ss, movedPiece, to_sq(move), stat_bonus(newDepth));
+                  update_continuation_histories(ss, movedPiece, to_sq(move), stat_bonus(newDepth), janggiHistory);
           }
           doFullDepthSearch = !janggiSearch && value > alpha && d < newDepth;
           didLMR = true;
@@ -1401,7 +1402,7 @@ moves_loop: // When in check, search starts from here
               int bonus = value > alpha ?  stat_bonus(newDepth)
                                         : -stat_bonus(newDepth);
 
-              update_continuation_histories(ss, movedPiece, to_sq(move), bonus);
+              update_continuation_histories(ss, movedPiece, to_sq(move), bonus, janggiHistory);
           }
       }
 
@@ -1519,7 +1520,7 @@ moves_loop: // When in check, search starts from here
     else if (   (depth >= 3 || PvNode)
              && !priorCapture
              && prevSq != SQ_NONE)
-        update_continuation_histories(ss-1, pos.piece_on(prevSq), prevSq, stat_bonus(depth));
+        update_continuation_histories(ss-1, pos.piece_on(prevSq), prevSq, stat_bonus(depth), janggiHistory);
 
     if (PvNode)
         bestValue = std::min(bestValue, maxValue);
@@ -1578,6 +1579,7 @@ moves_loop: // When in check, search starts from here
     }
 
     Thread* thisThread = pos.this_thread();
+    const bool janggiHistory = use_janggi_history(pos);
     bestMove = MOVE_NONE;
     ss->inCheck = pos.checkers();
     moveCount = 0;
@@ -1735,14 +1737,14 @@ moves_loop: // When in check, search starts from here
       ss->currentMove = move;
       ss->continuationHistory = &thisThread->continuationHistory[ss->inCheck]
                                                                 [captureOrPromotion]
-                                                                [history_slot(pos.moved_piece(move))]
+                                                                [history_slot(pos.moved_piece(move), janggiHistory)]
                                                                 [to_sq(move)];
 
       // Continuation history based pruning
       if (  !captureOrPromotion
           && bestValue > VALUE_TB_LOSS_IN_MAX_PLY
-          && (*contHist[0])[history_slot(pos.moved_piece(move))][to_sq(move)] < CounterMovePruneThreshold
-          && (*contHist[1])[history_slot(pos.moved_piece(move))][to_sq(move)] < CounterMovePruneThreshold)
+          && (*contHist[0])[history_slot(pos.moved_piece(move), janggiHistory)][to_sq(move)] < CounterMovePruneThreshold
+          && (*contHist[1])[history_slot(pos.moved_piece(move), janggiHistory)][to_sq(move)] < CounterMovePruneThreshold)
           continue;
 
       // Make and search the move
@@ -1875,7 +1877,8 @@ moves_loop: // When in check, search starts from here
                 thisThread->mainHistory[us][from_to(quietsSearched[i])] << -bonus2;
             if (pos.walling())
                 thisThread->gateHistory[us][gating_square(quietsSearched[i])] << -bonus2;
-            update_continuation_histories(ss, pos.moved_piece(quietsSearched[i]), to_sq(quietsSearched[i]), -bonus2);
+            update_continuation_histories(ss, pos.moved_piece(quietsSearched[i]), to_sq(quietsSearched[i]), -bonus2,
+                                           use_janggi_history(pos));
         }
     }
     else
@@ -1890,7 +1893,8 @@ moves_loop: // When in check, search starts from here
     // main killer move in previous ply when it gets refuted.
     if (   ((ss-1)->moveCount == 1 + (ss-1)->ttHit || ((ss-1)->currentMove == (ss-1)->killers[0]))
         && !pos.captured_piece())
-            update_continuation_histories(ss-1, pos.piece_on(prevSq), prevSq, -bonus1);
+            update_continuation_histories(ss-1, pos.piece_on(prevSq), prevSq, -bonus1,
+                                           use_janggi_history(pos));
 
     // Decrease stats for all non-best capture moves
     for (int i = 0; i < captureCount; ++i)
@@ -1908,7 +1912,7 @@ moves_loop: // When in check, search starts from here
   // update_continuation_histories() updates histories of the move pairs formed
   // by moves at ply -1, -2, -4, and -6 with current move.
 
-  void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
+  void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus, bool janggi) {
 
     for (int i : {1, 2, 4, 6})
     {
@@ -1916,7 +1920,7 @@ moves_loop: // When in check, search starts from here
         if (ss->inCheck && i > 2)
             break;
         if (is_ok((ss-i)->currentMove))
-            (*(ss-i)->continuationHistory)[history_slot(pc)][to] << bonus;
+            (*(ss-i)->continuationHistory)[history_slot(pc, janggi)][to] << bonus;
     }
   }
 
@@ -1937,7 +1941,8 @@ moves_loop: // When in check, search starts from here
     thisThread->mainHistory[us][from_to(move)] << bonus;
     if (pos.walling())
         thisThread->gateHistory[us][gating_square(move)] << bonus;
-    update_continuation_histories(ss, pos.moved_piece(move), to_sq(move), bonus);
+    update_continuation_histories(ss, pos.moved_piece(move), to_sq(move), bonus,
+                                   use_janggi_history(pos));
 
     // Penalty for reversed move in case of moved piece not being a pawn
     if (type_of(pos.moved_piece(move)) != PAWN && type_of(move) != DROP)

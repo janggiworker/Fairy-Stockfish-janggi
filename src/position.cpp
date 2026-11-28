@@ -55,6 +55,59 @@ namespace Zobrist {
   }
 }
 
+namespace {
+
+constexpr PieceSet JanggiPieceTypes = piece_set(ROOK) | piece_set(SOLDIER)
+                                    | piece_set(WAZIR) | piece_set(KING)
+                                    | piece_set(JANGGI_CANNON) | piece_set(HORSE)
+                                    | piece_set(JANGGI_ELEPHANT);
+
+inline bool is_janggi_material_variant(const Position& pos) {
+    return pos.material_counting() == JANGGI_MATERIAL
+        && pos.piece_types() == JanggiPieceTypes;
+}
+
+// Return true when a cannon of the moving side attacks 'target' in the
+// supplied post-move occupancy. A cannon needs exactly one non-cannon screen.
+inline bool janggi_cannon_attacks_square(const Position& pos, Square target,
+                                         Bitboard occupied, Bitboard ownCannons,
+                                         Bitboard allCannons) {
+    Bitboard candidates = ownCannons & PseudoAttacks[WHITE][ROOK][target];
+    if (pos.diagonal_lines() & target)
+        candidates |= ownCannons & PseudoAttacks[WHITE][BISHOP][target]
+                                  & pos.diagonal_lines();
+
+    while (candidates)
+    {
+        Square cannonSq = pop_lsb(candidates);
+        Bitboard screens = between_bb(cannonSq, target) & occupied & ~SquareBB[target];
+        if (screens && !more_than_one(screens) && !(screens & allCannons))
+            return true;
+    }
+    return false;
+}
+
+// Squares on which a move could add a screen between an opposing cannon and
+// our king. The final exact screen count is checked after the move.
+inline Bitboard janggi_cannon_screen_squares(const Position& pos, Square kingSq,
+                                             Color cannonColor) {
+    Bitboard candidates = pos.pieces(cannonColor, JANGGI_CANNON)
+                        & PseudoAttacks[WHITE][ROOK][kingSq];
+    if (pos.diagonal_lines() & kingSq)
+        candidates |= pos.pieces(cannonColor, JANGGI_CANNON)
+                    & PseudoAttacks[WHITE][BISHOP][kingSq]
+                    & pos.diagonal_lines();
+
+    Bitboard squares = 0;
+    while (candidates)
+    {
+        Square cannonSq = pop_lsb(candidates);
+        squares |= between_bb(kingSq, cannonSq) & ~SquareBB[cannonSq];
+    }
+    return squares;
+}
+
+} // namespace
 
 /// operator<<(Position) returns an ASCII representation of the position
 
@@ -118,6 +171,7 @@ std::ostream& operator<<(std::ostream& os, const Position& pos) {
       os << UCI::square(pos, pop_lsb(b)) << " ";
 
   if (    int(Tablebases::MaxCardinality) >= popcount(pos.pieces())
+      && Options["UCI_Variant"] == "chess"
       && !pos.can_castle(ANY_CASTLING))
   {
       StateInfo st;
@@ -586,6 +640,17 @@ void Position::set_check_info(StateInfo* si) const {
   si->blockersForKing[WHITE] = slider_blockers(pieces(BLACK), count<KING>(WHITE) ? square<KING>(WHITE) : SQ_NONE, si->pinners[BLACK], BLACK);
   si->blockersForKing[BLACK] = slider_blockers(pieces(WHITE), count<KING>(BLACK) ? square<KING>(BLACK) : SQ_NONE, si->pinners[WHITE], WHITE);
 
+  // Cache the squares where a move may add a cannon screen to a king line.
+  if (is_janggi_material_variant(*this))
+  {
+      si->janggiCannonScreenSquares[WHITE] = count<KING>(WHITE)
+          ? janggi_cannon_screen_squares(*this, square<KING>(WHITE), BLACK) : Bitboard(0);
+      si->janggiCannonScreenSquares[BLACK] = count<KING>(BLACK)
+          ? janggi_cannon_screen_squares(*this, square<KING>(BLACK), WHITE) : Bitboard(0);
+  }
+  else
+      si->janggiCannonScreenSquares[WHITE] = si->janggiCannonScreenSquares[BLACK] = 0;
+
   Square ksq = count<KING>(~sideToMove) ? square<KING>(~sideToMove) : SQ_NONE;
 
   // For unused piece types, the check squares are left uninitialized
@@ -594,11 +659,32 @@ void Position::set_check_info(StateInfo* si) const {
   {
       PieceType pt = pop_lsb(ps);
       PieceType movePt = pt == KING ? king_type() : pt;
-      // Pieces can not give check to a king outside of their mobility region
-      si->checkSquares[pt] = ksq != SQ_NONE && (board_bb(sideToMove, pt) & ksq) ? attacks_bb(~sideToMove, movePt, ksq, pieces()) : Bitboard(0);
-      // Unpromoted soldiers only attack forwards, i.e., can not give check from the rank of the king
-      if (pt == SOLDIER && ksq != SQ_NONE && relative_rank(sideToMove, ksq, max_rank()) < var->soldierPromotionRank)
-          si->checkSquares[pt] &= PseudoAttacks[~sideToMove][SHOGI_PAWN][ksq];
+      if (is_janggi_material_variant(*this))
+      {
+          // Geometric candidate superset; exact occupancy and blocker checks
+          // are performed by gives_check() and the QUIET_CHECKS filter.
+          Bitboard candidates = ksq == SQ_NONE ? Bitboard(0) : PseudoAttacks[~sideToMove][movePt][ksq];
+          if (ksq != SQ_NONE)
+          {
+              if (pt == ROOK)
+                  candidates |= PseudoAttacks[WHITE][BISHOP][ksq] & diagonal_lines();
+              else if (pt == SOLDIER)
+                  candidates |= PseudoAttacks[~sideToMove][PAWN][ksq] & diagonal_lines();
+              else if (pt == WAZIR || (pt == KING && king_type() == WAZIR))
+                  candidates |= PseudoAttacks[WHITE][FERS][ksq] & diagonal_lines();
+              else if (pt == JANGGI_CANNON)
+                  candidates = PseudoAttacks[WHITE][ROOK][ksq]
+                             | (PseudoAttacks[WHITE][BISHOP][ksq] & diagonal_lines());
+          }
+          si->checkSquares[pt] = candidates;
+      }
+      else
+      {
+          // Preserve upstream mobility-region and unpromoted-soldier checks.
+          si->checkSquares[pt] = ksq != SQ_NONE && (board_bb(sideToMove, pt) & ksq) ? attacks_bb(~sideToMove, movePt, ksq, pieces()) : Bitboard(0);
+          if (pt == SOLDIER && ksq != SQ_NONE && relative_rank(sideToMove, ksq, max_rank()) < var->soldierPromotionRank)
+              si->checkSquares[pt] &= PseudoAttacks[~sideToMove][SHOGI_PAWN][ksq];
+      }
       // Collect special piece types that require slower check and evasion detection
       if (AttackRiderTypes[movePt] & NON_SLIDING_RIDERS)
           si->nonSlidingRiders |= pieces(pt);
@@ -950,6 +1036,76 @@ Bitboard Position::slider_blockers(Bitboard sliders, Square s, Bitboard& pinners
 /// given square. Slider attacks use the occupied bitboard to indicate occupancy.
 
 Bitboard Position::attackers_to(Square s, Bitboard occupied, Color c, Bitboard janggiCannons) const {
+
+  // Janggi-specialized attack detection for the material-counting variants.
+  // The general engine iterates through every configured fairy piece type and
+  // checks its movement-region table at each call. Janggi has a fixed set of
+  // movers; avoid that dispatch on the most frequent attack query path.
+  // Preserve the generic palace diagonal handling below.
+  // Keep configurable/custom fairy variants on the general attack path.
+  if (var->materialCounting == JANGGI_MATERIAL && var->pieceTypes == JanggiPieceTypes
+      && !var->fastAttacksJanggi)
+  {
+      Bitboard b = 0;
+
+      // On the main grid, kings and guards are restricted to their own palaces.
+      // Attackers on palace diagonals are added by the common code below.
+      b |= attacks_bb(~c, ROOK, s, occupied) & pieces(c, ROOK);
+      b |= attacks_bb(~c, SOLDIER, s, occupied) & pieces(c, SOLDIER);
+      if (board_bb(c, WAZIR) & s)
+          b |= attacks_bb(~c, WAZIR, s, occupied) & pieces(c, WAZIR);
+      if (board_bb(c, KING) & s)
+          b |= attacks_bb(~c, king_type(), s, occupied) & pieces(c, KING);
+      {
+          // Avoid evaluating the second hopper ray when no live cannon
+          // from this side attacks the target even under the first ray.
+          const Bitboard cannonCandidates = attacks_bb(~c, JANGGI_CANNON, s, occupied)
+                                              & pieces(c, JANGGI_CANNON);
+          if (cannonCandidates)
+              b |= cannonCandidates & attacks_bb(~c, JANGGI_CANNON, s, occupied & ~janggiCannons);
+      }
+
+      // Both Horse and Elephant have a blocking leg: their reverse pseudo
+      // attack masks only provide candidates, not guaranteed real attacks.
+      {
+          Bitboard candidates = PseudoAttacks[~c][HORSE][s] & pieces(c, HORSE);
+          while (candidates)
+          {
+              const Square from = pop_lsb(candidates);
+              if (attacks_bb(c, HORSE, from, occupied) & s)
+                  b |= from;
+          }
+      }
+      {
+          Bitboard candidates = PseudoAttacks[~c][JANGGI_ELEPHANT][s] & pieces(c, JANGGI_ELEPHANT);
+          while (candidates)
+          {
+              const Square from = pop_lsb(candidates);
+              if (attacks_bb(c, JANGGI_ELEPHANT, from, occupied) & s)
+                  b |= from;
+          }
+      }
+
+      // Janggi has special palace diagonals for guards, kings, soldiers,
+      // rooks and cannons. Exactly mirror the generic extra attack logic.
+      if (diagonal_lines() & s)
+      {
+          Bitboard diags = 0;
+          if (king_type() == WAZIR)
+              diags |= attacks_bb(~c, FERS, s, occupied) & pieces(c, KING);
+          diags |= attacks_bb(~c, FERS, s, occupied) & pieces(c, WAZIR);
+          diags |= attacks_bb(~c, PAWN, s, occupied) & pieces(c, SOLDIER);
+          diags |= rider_attacks_bb<RIDER_BISHOP>(s, occupied) & pieces(c, ROOK);
+          const Bitboard diagCannonCandidates = rider_attacks_bb<RIDER_CANNON_DIAG>(s, occupied)
+                                                & pieces(c, JANGGI_CANNON);
+          if (diagCannonCandidates)
+              diags |= diagCannonCandidates & rider_attacks_bb<RIDER_CANNON_DIAG>(s, occupied & ~janggiCannons);
+          b |= diags & diagonal_lines();
+      }
+      if ((b & pieces(SOLDIER)) && relative_rank(c, s, max_rank()) < var->soldierPromotionRank)
+          b ^= b & pieces(SOLDIER) & ~PseudoAttacks[~c][SHOGI_PAWN][s];
+      return b;
+  }
 
   // Use a faster version for variants with moderate rule variations
   if (var->fastAttacks)
@@ -1396,6 +1552,14 @@ bool Position::legal(Move m) const {
   if (!count<KING>(us))
       return true;
 
+  // Janggi fast legality test: only a blocker or a move that creates a cannon
+  // screen needs the full attack verification when not already in check.
+  if (is_janggi_material_variant(*this)
+      && !checkers()
+      && !(blockers_for_king(us) & from)
+      && !(st->janggiCannonScreenSquares[us] & to))
+      return true;
+
   // When not in check and all pins are known, only a pinned piece can expose the king.
   // Pinned pieces still need the full test, since leapers can jump over the pinner.
   if (   var->fastLegal
@@ -1439,6 +1603,13 @@ bool Position::pseudo_legal(const Move m) const {
             && (drop_region(us, type_of(pc)) & ~pieces() & to)
             && (   type_of(pc) == in_hand_piece_type(m)
                 || (drop_promoted() && type_of(pc) == promoted_piece_type(in_hand_piece_type(m))));
+
+  // A regular Janggi pass is fixed and does not change the board.
+  const Square passFrom = count<KING>(us) ? square<KING>(us)
+                                          : pieces(us) ? lsb(pieces(us)) : SQ_NONE;
+  if (is_janggi_material_variant(*this) && is_pass(m) && pass(us)
+      && !pass_on_stalemate(us) && !var->wallOrMove && from == passFrom)
+      return !checkers() || st->bikjang;
 
   // Use a slower but simpler function for uncommon cases
   // yet we skip the legality check of MoveList<LEGAL>().
@@ -1559,8 +1730,12 @@ bool Position::gives_check(Move m) const {
 
   Bitboard occupied = (type_of(m) != DROP ? pieces() ^ from : pieces()) | to;
   Bitboard janggiCannons = pieces(JANGGI_CANNON);
+  Bitboard ownJanggiCannons = pieces(sideToMove, JANGGI_CANNON);
   if (type_of(moved_piece(m)) == JANGGI_CANNON)
+  {
       janggiCannons = (type_of(m) == DROP ? janggiCannons : janggiCannons ^ from) | to;
+      ownJanggiCannons = (type_of(m) == DROP ? ownJanggiCannons : ownJanggiCannons ^ from) | to;
+  }
   else if (janggiCannons & to)
       janggiCannons ^= to;
 
@@ -1570,7 +1745,34 @@ bool Position::gives_check(Move m) const {
       && (board_bb(sideToMove, type_of(moved_piece(m))) & square<KING>(~sideToMove)))
   {
       PieceType pt = type_of(moved_piece(m));
-      if (pt == JANGGI_CANNON)
+      if (is_janggi_material_variant(*this))
+      {
+          Square enemyKing = square<KING>(~sideToMove);
+          if (pt == JANGGI_CANNON)
+          {
+              if ((check_squares(pt) & to)
+                  && janggi_cannon_attacks_square(*this, enemyKing, occupied,
+                                                  ownJanggiCannons, janggiCannons))
+                  return true;
+          }
+          else if (check_squares(pt) & to)
+          {
+              PieceType movePt = pt == KING ? king_type() : pt;
+              Bitboard directAttacks = attacks_bb(sideToMove, movePt, to, occupied);
+              if (more_than_one(diagonal_lines() & (to | enemyKing)))
+              {
+                  if (pt == ROOK)
+                      directAttacks |= attacks_bb(sideToMove, BISHOP, to, occupied) & diagonal_lines();
+                  else if (pt == SOLDIER)
+                      directAttacks |= attacks_bb(sideToMove, PAWN, to, occupied) & diagonal_lines();
+                  else if (pt == WAZIR || (pt == KING && king_type() == WAZIR))
+                      directAttacks |= attacks_bb(sideToMove, FERS, to, occupied) & diagonal_lines();
+              }
+              if (directAttacks & enemyKing)
+                  return true;
+          }
+      }
+      else if (pt == JANGGI_CANNON)
       {
           if (attacks_bb(sideToMove, pt, to, occupied) & attacks_bb(sideToMove, pt, to, occupied & ~janggiCannons) & square<KING>(~sideToMove))
               return true;
@@ -1585,8 +1787,18 @@ bool Position::gives_check(Move m) const {
   }
 
   // Is there a discovered check?
-  if (  ((type_of(m) != DROP && (blockers_for_king(~sideToMove) & from)) || (non_sliding_riders() & pieces(sideToMove)))
-      && attackers_to(square<KING>(~sideToMove), occupied, sideToMove, janggiCannons) & occupied)
+  if (is_janggi_material_variant(*this))
+  {
+      if (type_of(m) != DROP && (blockers_for_king(~sideToMove) & from)
+          && (attackers_to(square<KING>(~sideToMove), occupied, sideToMove, janggiCannons) & occupied))
+          return true;
+      if ((st->janggiCannonScreenSquares[~sideToMove] & to)
+          && janggi_cannon_attacks_square(*this, square<KING>(~sideToMove),
+                                          occupied, ownJanggiCannons, janggiCannons))
+          return true;
+  }
+  else if (  ((type_of(m) != DROP && (blockers_for_king(~sideToMove) & from)) || (non_sliding_riders() & pieces(sideToMove)))
+           && attackers_to(square<KING>(~sideToMove), occupied, sideToMove, janggiCannons) & occupied)
       return true;
 
   // Is there a check by gated pieces?
@@ -2665,6 +2877,68 @@ bool Position::see_ge(Move m, Value threshold) const {
   if (var->petrifyOnCaptureTypes & type_of(moved_piece(m)) && capture(m))
       return false;
 
+  // Janggi: all attacker types must be evaluated in *value order*,
+  // including soldier, guard, elephant, horse and cannon. Re-evaluate the
+  // rays after each hypothetical exchange because cannon screens and the
+  // blocking legs of horses/elephants make ordinary chess X-rays invalid.
+  if (is_janggi_material_variant(*this) && type_of(m) == NORMAL)
+  {
+      Bitboard exchangeOcc = (pieces() ^ from) ^ to;
+      // The target square is intentionally absent from exchangeOcc. Keep a
+      // matching live-cannon mask so Cannon screens are recalculated after
+      // each hypothetical capture rather than using the original position.
+      Bitboard exchangeCannons = pieces(JANGGI_CANNON) & exchangeOcc;
+      Color exchangeSide = color_of(moved_piece(m));
+      Piece occupant = moved_piece(m); // The moving piece initially on 'to'.
+      int exchangeResult = 1;
+      int exchangeSwap = swap;
+
+      while (true)
+      {
+          exchangeSide = ~exchangeSide;
+          Bitboard candidates = attackers_to(to, exchangeOcc, exchangeSide, exchangeCannons)
+                                & pieces(exchangeSide) & exchangeOcc;
+          // Janggi cannons cannot capture another cannon.
+          if (type_of(occupant) == JANGGI_CANNON)
+              candidates &= ~pieces(exchangeSide, JANGGI_CANNON);
+          if (pinners(~exchangeSide) & exchangeOcc)
+              candidates &= ~blockers_for_king(exchangeSide);
+          if (!candidates)
+              break;
+
+          Square cheapest = SQ_NONE;
+          Value cheapestValue = VALUE_INFINITE;
+          Bitboard nonKing = candidates & ~pieces(KING);
+          Bitboard selectable = nonKing ? nonKing : candidates;
+          while (selectable)
+          {
+              Square attackerSquare = pop_lsb(selectable);
+              const Value attackerValue = PieceValue[MG][piece_on(attackerSquare)];
+              if (attackerValue < cheapestValue)
+                  cheapestValue = attackerValue, cheapest = attackerSquare;
+          }
+          if (cheapest == SQ_NONE)
+              break;
+
+          exchangeResult ^= 1;
+          // A king capture is only valid if the square cannot be recaptured.
+          if (type_of(piece_on(cheapest)) == KING)
+          {
+              Bitboard afterKing = exchangeOcc ^ SquareBB[cheapest];
+              Bitboard afterKingCannons = exchangeCannons & afterKing;
+              return (attackers_to(to, afterKing, ~exchangeSide, afterKingCannons)
+                        & pieces(~exchangeSide) & afterKing) ? exchangeResult ^ 1 : exchangeResult;
+          }
+          if ((exchangeSwap = cheapestValue - exchangeSwap) < exchangeResult)
+              break;
+
+          occupant = piece_on(cheapest);
+          exchangeOcc ^= SquareBB[cheapest];
+          exchangeCannons &= exchangeOcc;
+      }
+      return bool(exchangeResult);
+  }
+
   Bitboard occupied = (type_of(m) != DROP ? pieces() ^ from : pieces()) ^ to;
   Color stm = color_of(moved_piece(m));
   Bitboard attackers = attackers_to(to, occupied);
@@ -2804,77 +3078,102 @@ bool Position::is_optional_game_end(Value& result, int ply, int countStarted) co
   }
 
   // n-fold repetition
-  // Without a previous occurrence of the current position (see st->repetition)
-  // only the Janggi move repetition rule can end the game.
-  if (n_fold_rule() && (st->repetition || var->moveRepetitionIllegal))
+  if (n_fold_rule() && (st->repetition || var->moveRepetitionIllegal || var->materialCounting == JANGGI_MATERIAL))
   {
       int end = captures_to_hand() ? st->pliesFromNull : std::min(st->rule50, st->pliesFromNull);
 
       if (end >= 4)
       {
           StateInfo* stp = st->previous->previous;
-          int cnt = 0;
-          bool perpetualThem = var->perpetualCheckIllegal && st->checkersBB && stp->checkersBB;
-          bool perpetualUs = var->perpetualCheckIllegal && st->previous->checkersBB && stp->previous->checkersBB;
-          Bitboard chaseThem = undo_move_board(st->chased, st->previous->move) & stp->chased;
-          Bitboard chaseUs = undo_move_board(st->previous->chased, stp->move) & stp->previous->chased;
           int moveRepetition = var->moveRepetitionIllegal
                                && type_of(st->move) == NORMAL
                                && !st->previous->checkersBB && !stp->previous->checkersBB
                                && (board_bb(~side_to_move(), type_of(piece_on(to_sq(st->move)))) & board_bb(side_to_move(), KING))
                                ? (stp->move == reverse_move(st->move) ? 2 : is_pass(stp->move) ? 1 : 0) : 0;
 
-          for (int i = 4; i <= end; i += 2)
+          // do_move() already records whether the current position occurred
+          // earlier. If it did not, and no Janggi move-repetition sequence can
+          // have started, scanning every older StateInfo cannot change the
+          // result. Keep the full scan for either possible adjudication path.
+          if (st->repetition || moveRepetition)
           {
-              // Janggi repetition rule
-              if (moveRepetition > 0)
-              {
-                  if (i + 1 <= end && stp->previous->previous->previous->checkersBB)
-                      moveRepetition = 0;
-                  else if (moveRepetition < 4)
-                  {
-                      if (stp->previous->previous->move == reverse_move((moveRepetition == 1 ? st : stp)->move))
-                          moveRepetition++;
-                      else
-                          moveRepetition = 0;
-                  }
-                  else
-                  {
-                      assert(moveRepetition == 4);
-                      if (!stp->previous->previous->capturedPiece && from_sq(stp->move) == to_sq(stp->previous->previous->move))
-                      {
-                          result = VALUE_MATE;
-                          return true;
-                      }
-                      else
-                          moveRepetition = 0;
-                  }
-              }
-              // Chased pieces are empty when there is no previous move
-              if (i != st->pliesFromNull)
-                  chaseThem = undo_move_board(chaseThem, stp->previous->move) & stp->previous->previous->chased;
-              stp = stp->previous->previous;
-              perpetualThem &= bool(stp->checkersBB);
+            int cnt = 0;
+            bool perpetualThem = var->perpetualCheckIllegal && st->checkersBB && stp->checkersBB;
+            bool perpetualUs = var->perpetualCheckIllegal && st->previous->checkersBB && stp->previous->checkersBB;
+            Bitboard chaseThem = undo_move_board(st->chased, st->previous->move) & stp->chased;
+            Bitboard chaseUs = undo_move_board(st->previous->chased, stp->move) & stp->previous->chased;
 
-              // Return a draw score if a position repeats once earlier but strictly
-              // after the root, or repeats twice before or at the root.
-              if (   stp->key == st->key
-                  && ++cnt + 1 >= (ply > i && !moveRepetition && !chaseUs && !chaseThem && !perpetualUs && !perpetualThem ? 2 : n_fold_rule()))
-              {
-                  result = convert_mate_value(  (perpetualThem || perpetualUs) ? (!perpetualUs ? VALUE_MATE : !perpetualThem ? -VALUE_MATE : VALUE_DRAW)
-                                              : (chaseThem || chaseUs) ? (!chaseUs ? VALUE_MATE : !chaseThem ? -VALUE_MATE : VALUE_DRAW)
-                                              : var->nFoldValueAbsolute && sideToMove == BLACK ? -var->nFoldValue
-                                              : var->nFoldValue, ply);
-                  if (result == VALUE_DRAW && var->materialCounting)
-                      result = convert_mate_value(material_counting_result(), ply);
-                  return true;
-              }
+            for (int i = 4; i <= end; i += 2)
+            {
+                // Janggi repetition rule
+                if (moveRepetition > 0)
+                {
+                    if (i + 1 <= end && stp->previous->previous->previous->checkersBB)
+                        moveRepetition = 0;
+                    else if (moveRepetition < 4)
+                    {
+                        if (stp->previous->previous->move == reverse_move((moveRepetition == 1 ? st : stp)->move))
+                            moveRepetition++;
+                        else
+                            moveRepetition = 0;
+                    }
+                    else
+                    {
+                        assert(moveRepetition == 4);
+                        if (!stp->previous->previous->capturedPiece && from_sq(stp->move) == to_sq(stp->previous->previous->move))
+                        {
+                            result = VALUE_MATE;
+                            return true;
+                        }
+                        else
+                            moveRepetition = 0;
+                    }
+                }
+                // Chased pieces are empty when there is no previous move
+                if (i != st->pliesFromNull)
+                    chaseThem = undo_move_board(chaseThem, stp->previous->move) & stp->previous->previous->chased;
+                stp = stp->previous->previous;
+                perpetualThem &= bool(stp->checkersBB);
 
-              if (i + 1 <= end)
-              {
-                  perpetualUs &= bool(stp->previous->checkersBB);
-                  chaseUs = undo_move_board(chaseUs, stp->move) & stp->previous->chased;
-              }
+                // Return a draw score if a position repeats once earlier but strictly
+                // after the root, or repeats twice before or at the root.
+                if (stp->key == st->key)
+                {
+                    ++cnt;
+                    // A two-fold search shortcut is appropriate for a normal draw,
+                    // but not for Janggi material-scoring or illegal repetitions.
+                    // An early draw here can hide a point-winning line.
+                    const bool afterRootDrawShortcut = ply > i
+                            && var->nFoldValue == VALUE_DRAW
+                            && !var->nFoldValueAbsolute
+                            && !var->materialCounting
+                            && !var->moveRepetitionIllegal
+                            && !moveRepetition
+                            && !chaseUs && !chaseThem
+                            && !perpetualUs && !perpetualThem;
+                    const int repetitionThreshold = afterRootDrawShortcut ? 2 : n_fold_rule();
+                    if (cnt + 1 < repetitionThreshold)
+                    {
+                        // Continue examining older repetitions.
+                    }
+                    else
+                    {
+                    result = convert_mate_value(  (perpetualThem || perpetualUs) ? (!perpetualUs ? VALUE_MATE : !perpetualThem ? -VALUE_MATE : VALUE_DRAW)
+                                                : (chaseThem || chaseUs) ? (!chaseUs ? VALUE_MATE : !chaseThem ? -VALUE_MATE : VALUE_DRAW)
+                                                : var->nFoldValueAbsolute && sideToMove == BLACK ? -var->nFoldValue
+                                                : var->nFoldValue, ply);
+                        if (result == VALUE_DRAW && var->materialCounting)
+                            result = convert_mate_value(material_counting_result(), ply);
+                        return true;
+                    }
+                }
+
+                if (i + 1 <= end)
+                {
+                    perpetualUs &= bool(stp->previous->checkersBB);
+                    chaseUs = undo_move_board(chaseUs, stp->move) & stp->previous->chased;
+                }
+            }
           }
       }
   }
@@ -2915,6 +3214,7 @@ bool Position::is_optional_game_end(Value& result, int ply, int countStarted) co
 /// Position::is_immediate_game_end() tests whether the position ends the game
 /// immediately by a variant rule, i.e., there are no more legal moves.
 /// It does not detect stalemates.
+
 
 bool Position::is_immediate_game_end(Value& result, int ply) const {
 

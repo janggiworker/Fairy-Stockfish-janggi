@@ -124,7 +124,31 @@ constexpr auto HistorySlots = [] {
     return slots;
 }();
 
-inline int history_slot(Piece pc) { return HistorySlots[pc]; }
+constexpr PieceSet JanggiHistoryPieceTypes = piece_set(ROOK) | piece_set(SOLDIER)
+                                                | piece_set(WAZIR) | piece_set(KING)
+                                                | piece_set(JANGGI_CANNON) | piece_set(HORSE)
+                                                | piece_set(JANGGI_ELEPHANT);
+
+inline bool use_janggi_history(const Position& pos) {
+    return pos.piece_types() == JanggiHistoryPieceTypes;
+}
+
+inline int history_slot(Piece pc, bool janggi = false) {
+    if (janggi && pc != NO_PIECE) {
+        const int colorOffset = (pc / PIECE_TYPE_NB) * PIECE_SLOTS;
+        switch (type_of(pc)) {
+        case JANGGI_CANNON:    return colorOffset + 1;
+        case SOLDIER:          return colorOffset + 2;
+        case HORSE:            return colorOffset + 3;
+        case ROOK:             return colorOffset + 4;
+        case JANGGI_ELEPHANT:  return colorOffset + 5;
+        case WAZIR:            return colorOffset + 6;
+        case KING:             return colorOffset + 7;
+        default:               break;
+        }
+    }
+    return HistorySlots[pc];
+}
 
 /// MovePicker class is used to pick one pseudo-legal move at a time from the
 /// current position. The most important method is next_move(), which returns a

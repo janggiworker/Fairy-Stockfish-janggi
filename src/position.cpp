@@ -17,6 +17,7 @@
 */
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef> // For offsetof()
 #include <cstring> // For std::memset, std::memcmp
@@ -635,10 +636,33 @@ void Position::set_castling_right(Color c, Square rfrom) {
 
 /// Position::set_check_info() sets king attacks to detect if a move gives check
 
+void Position::compute_janggi_blockers(Color c) const {
+  st->blockersForKing[c] = slider_blockers(pieces(~c), count<KING>(c) ? square<KING>(c) : SQ_NONE, st->pinners[~c], ~c);
+  st->blockersComputed |= uint8_t(1u << c);
+}
+
+void Position::compute_janggi_cannon_screens(Color c) const {
+  st->janggiCannonScreenSquares[c] = count<KING>(c)
+      ? janggi_cannon_screen_squares(*this, square<KING>(c), ~c) : Bitboard(0);
+  st->blockersComputed |= uint8_t(4u << c);
+}
+
 void Position::set_check_info(StateInfo* si) const {
+
+  if (var->lazyCheckInfoJanggi)
+  {
+      si->blockersComputed = 0;
+      si->nonSlidingRiders = pieces(JANGGI_CANNON) | pieces(HORSE) | pieces(JANGGI_ELEPHANT);
+      si->shak = false;
+      si->bikjang = false;
+      si->chased = 0;
+      si->legalCapture = NO_VALUE;
+      return;
+  }
 
   si->blockersForKing[WHITE] = slider_blockers(pieces(BLACK), count<KING>(WHITE) ? square<KING>(WHITE) : SQ_NONE, si->pinners[BLACK], BLACK);
   si->blockersForKing[BLACK] = slider_blockers(pieces(WHITE), count<KING>(BLACK) ? square<KING>(BLACK) : SQ_NONE, si->pinners[WHITE], WHITE);
+  si->blockersComputed = 0xFu;
 
   // Cache the squares where a move may add a cannon screen to a king line.
   if (is_janggi_material_variant(*this))
@@ -969,6 +993,66 @@ Bitboard Position::slider_blockers(Bitboard sliders, Square s, Bitboard& pinners
       snipers &= ~(attacks_bb<ROOK>(s, pieces()) | attacks_bb<BISHOP>(s, pieces()));
       slidingSnipers = snipers;
   }
+  else if (is_janggi_material_variant(*this))
+  {
+      const Bitboard occ = pieces();
+      const Bitboard rookCand = sliders & PseudoAttacks[WHITE][ROOK][s] & pieces(c, ROOK);
+      if (rookCand)
+      {
+          Bitboard direct = 0;
+          if (rookCand & rank_bb(s))
+              direct |= rider_attacks_bb<RIDER_ROOK_H>(s, occ);
+          if (rookCand & file_bb(s))
+              direct |= rider_attacks_bb<RIDER_ROOK_V>(s, occ);
+          const Bitboard rookSnipers = rookCand & ~direct;
+          snipers |= rookSnipers;
+          slidingSnipers |= rookSnipers;
+      }
+
+      const Bitboard cannonCand = sliders & PseudoAttacks[WHITE][ROOK][s] & pieces(c, JANGGI_CANNON);
+      if (cannonCand)
+      {
+          Bitboard direct = 0;
+          if (cannonCand & rank_bb(s))
+              direct |= rider_attacks_bb<RIDER_CANNON_H>(s, occ);
+          if (cannonCand & file_bb(s))
+              direct |= rider_attacks_bb<RIDER_CANNON_V>(s, occ);
+          snipers |= cannonCand & ~direct;
+      }
+
+      Bitboard horseCand = sliders & PseudoAttacks[~c][HORSE][s] & pieces(c, HORSE);
+      while (horseCand)
+      {
+          const Square s2 = pop_lsb(horseCand);
+          if (between_bb(s, s2, HORSE) & occ)
+          {
+              snipers |= s2;
+              slidingSnipers |= s2;
+          }
+      }
+
+      Bitboard eleCand = sliders & PseudoAttacks[~c][JANGGI_ELEPHANT][s] & pieces(c, JANGGI_ELEPHANT);
+      while (eleCand)
+      {
+          const Square s2 = pop_lsb(eleCand);
+          if (between_bb(s, s2, JANGGI_ELEPHANT) & occ)
+          {
+              snipers |= s2;
+              slidingSnipers |= s2;
+          }
+      }
+
+      if (diagonal_lines() & s)
+      {
+          const Bitboard diagRooks = diagonal_lines() & PseudoAttacks[WHITE][BISHOP][s] & sliders & pieces(c, ROOK);
+          if (diagRooks)
+          {
+              const Bitboard diagSnipers = diagRooks & ~rider_attacks_bb<RIDER_BISHOP>(s, occ);
+              snipers |= diagSnipers;
+              slidingSnipers |= diagSnipers;
+          }
+      }
+  }
   else
   {
       // Only piece types with blockable attacks can be snipers
@@ -1043,36 +1127,44 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied, Color c, Bitboard j
   // movers; avoid that dispatch on the most frequent attack query path.
   // Preserve the generic palace diagonal handling below.
   // Keep configurable/custom fairy variants on the general attack path.
-  if (var->materialCounting == JANGGI_MATERIAL && var->pieceTypes == JanggiPieceTypes
-      && !var->fastAttacksJanggi)
+  if (var->materialCounting == JANGGI_MATERIAL && var->pieceTypes == JanggiPieceTypes)
   {
-      Bitboard b = 0;
+      Bitboard b = LeaperAttacks[~c][SOLDIER][s] & pieces(c, SOLDIER);
 
-      // On the main grid, kings and guards are restricted to their own palaces.
-      // Attackers on palace diagonals are added by the common code below.
-      b |= attacks_bb(~c, ROOK, s, occupied) & pieces(c, ROOK);
-      b |= attacks_bb(~c, SOLDIER, s, occupied) & pieces(c, SOLDIER);
+      const Bitboard rooks = pieces(c, ROOK);
+      if (rooks & rank_bb(s))
+          b |= rider_attacks_bb<RIDER_ROOK_H>(s, occupied) & rooks;
+      if (rooks & file_bb(s))
+          b |= rider_attacks_bb<RIDER_ROOK_V>(s, occupied) & rooks;
+
       if (board_bb(c, WAZIR) & s)
-          b |= attacks_bb(~c, WAZIR, s, occupied) & pieces(c, WAZIR);
+          b |= LeaperAttacks[~c][WAZIR][s] & pieces(c, WAZIR);
       if (board_bb(c, KING) & s)
-          b |= attacks_bb(~c, king_type(), s, occupied) & pieces(c, KING);
+          b |= LeaperAttacks[~c][king_type()][s] & pieces(c, KING);
+
+      const Bitboard cannons = pieces(c, JANGGI_CANNON);
+      if (cannons & PseudoAttacks[WHITE][ROOK][s])
       {
-          // Avoid evaluating the second hopper ray when no live cannon
-          // from this side attacks the target even under the first ray.
-          const Bitboard cannonCandidates = attacks_bb(~c, JANGGI_CANNON, s, occupied)
-                                              & pieces(c, JANGGI_CANNON);
-          if (cannonCandidates)
-              b |= cannonCandidates & attacks_bb(~c, JANGGI_CANNON, s, occupied & ~janggiCannons);
+          if (cannons & rank_bb(s))
+          {
+              const Bitboard hc = rider_attacks_bb<RIDER_CANNON_H>(s, occupied) & cannons;
+              if (hc)
+                  b |= hc & rider_attacks_bb<RIDER_CANNON_H>(s, occupied & ~janggiCannons);
+          }
+          if (cannons & file_bb(s))
+          {
+              const Bitboard vc = rider_attacks_bb<RIDER_CANNON_V>(s, occupied) & cannons;
+              if (vc)
+                  b |= vc & rider_attacks_bb<RIDER_CANNON_V>(s, occupied & ~janggiCannons);
+          }
       }
 
-      // Both Horse and Elephant have a blocking leg: their reverse pseudo
-      // attack masks only provide candidates, not guaranteed real attacks.
       {
           Bitboard candidates = PseudoAttacks[~c][HORSE][s] & pieces(c, HORSE);
           while (candidates)
           {
               const Square from = pop_lsb(candidates);
-              if (attacks_bb(c, HORSE, from, occupied) & s)
+              if (!(between_bb(s, from, HORSE) & occupied))
                   b |= from;
           }
       }
@@ -1081,28 +1173,30 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied, Color c, Bitboard j
           while (candidates)
           {
               const Square from = pop_lsb(candidates);
-              if (attacks_bb(c, JANGGI_ELEPHANT, from, occupied) & s)
+              if (!(between_bb(s, from, JANGGI_ELEPHANT) & occupied))
                   b |= from;
           }
       }
 
-      // Janggi has special palace diagonals for guards, kings, soldiers,
-      // rooks and cannons. Exactly mirror the generic extra attack logic.
       if (diagonal_lines() & s)
       {
-          Bitboard diags = 0;
+          Bitboard diags = LeaperAttacks[~c][FERS][s] & pieces(c, WAZIR);
           if (king_type() == WAZIR)
-              diags |= attacks_bb(~c, FERS, s, occupied) & pieces(c, KING);
-          diags |= attacks_bb(~c, FERS, s, occupied) & pieces(c, WAZIR);
-          diags |= attacks_bb(~c, PAWN, s, occupied) & pieces(c, SOLDIER);
-          diags |= rider_attacks_bb<RIDER_BISHOP>(s, occupied) & pieces(c, ROOK);
-          const Bitboard diagCannonCandidates = rider_attacks_bb<RIDER_CANNON_DIAG>(s, occupied)
-                                                & pieces(c, JANGGI_CANNON);
-          if (diagCannonCandidates)
-              diags |= diagCannonCandidates & rider_attacks_bb<RIDER_CANNON_DIAG>(s, occupied & ~janggiCannons);
+              diags |= LeaperAttacks[~c][FERS][s] & pieces(c, KING);
+          diags |= LeaperAttacks[~c][PAWN][s] & pieces(c, SOLDIER);
+          if (rooks & diagonal_lines())
+              diags |= rider_attacks_bb<RIDER_BISHOP>(s, occupied) & rooks;
+          if (cannons & diagonal_lines())
+          {
+              const Bitboard dc = rider_attacks_bb<RIDER_CANNON_DIAG>(s, occupied) & cannons;
+              if (dc)
+                  diags |= dc & rider_attacks_bb<RIDER_CANNON_DIAG>(s, occupied & ~janggiCannons);
+          }
           b |= diags & diagonal_lines();
       }
-      if ((b & pieces(SOLDIER)) && relative_rank(c, s, max_rank()) < var->soldierPromotionRank)
+
+      if (var->soldierPromotionRank != RANK_1
+          && (b & pieces(SOLDIER)) && relative_rank(c, s, max_rank()) < var->soldierPromotionRank)
           b ^= b & pieces(SOLDIER) & ~PseudoAttacks[~c][SHOGI_PAWN][s];
       return b;
   }
@@ -1309,6 +1403,43 @@ bool Position::legal(Move m) const {
   assert(color_of(moved_piece(m)) == us);
   assert(!count<KING>(us) || piece_on(square<KING>(us)) == make_piece(us, KING));
   assert(board_bb() & to);
+
+  if (var->pureJanggi)
+  {
+      if (st->bikjang && is_pass(m))
+          return true;
+
+      const Piece moved = board[from];
+      if (type_of(moved) == KING)
+      {
+          if (from == to)
+              return !checkers();
+          const Bitboard occupied = (pieces() ^ from) | to;
+          if (st->bikjang && (attacks_bb(~us, ROOK, to, occupied) & pieces(~us, KING) & ~square_bb(to)))
+              return false;
+          return !attackers_to(to, occupied, ~us);
+      }
+
+      if (!count<KING>(us))
+          return true;
+
+      const Bitboard occupied = (pieces() ^ from) | to;
+      if (st->bikjang && (attacks_bb(~us, ROOK, square<KING>(us), occupied) & pieces(~us, KING) & ~square_bb(to)))
+          return false;
+
+      if (   !checkers()
+          && !(blockers_for_king(us) & from)
+          && !(janggi_cannon_screens(us) & to))
+          return true;
+
+      Bitboard janggiCannons = pieces(JANGGI_CANNON);
+      if (type_of(moved) == JANGGI_CANNON)
+          janggiCannons = (janggiCannons ^ from) | to;
+      else if (janggiCannons & to)
+          janggiCannons ^= to;
+
+      return !(attackers_to(square<KING>(us), occupied, ~us, janggiCannons) & ~SquareBB[to]);
+  }
 
   // Illegal checks
   if ((!checking_permitted() || (sittuyin_promotion() && type_of(m) == PROMOTION) || (!drop_checks() && type_of(m) == DROP)) && gives_check(m))
@@ -1557,7 +1688,7 @@ bool Position::legal(Move m) const {
   if (is_janggi_material_variant(*this)
       && !checkers()
       && !(blockers_for_king(us) & from)
-      && !(st->janggiCannonScreenSquares[us] & to))
+      && !(janggi_cannon_screens(us) & to))
       return true;
 
   // When not in check and all pins are known, only a pinned piece can expose the king.
@@ -1728,6 +1859,69 @@ bool Position::gives_check(Move m) const {
   if (!count<KING>(~sideToMove))
       return false;
 
+  if (var->pureJanggi)
+  {
+      if (from == to)
+          return false;
+
+      const Square enemyKing = square<KING>(~sideToMove);
+      const PieceType pt = type_of(board[from]);
+      const Bitboard occupied = (pieces() ^ from) | to;
+      Bitboard janggiCannons = pieces(JANGGI_CANNON);
+      Bitboard ownJanggiCannons = pieces(sideToMove, JANGGI_CANNON);
+
+      if (pt == JANGGI_CANNON)
+      {
+          janggiCannons = (janggiCannons ^ from) | to;
+          ownJanggiCannons = (ownJanggiCannons ^ from) | to;
+      }
+      else if (janggiCannons & to)
+          janggiCannons ^= to;
+
+      if ((check_squares(pt) & to) && (pt != WAZIR && pt != KING))
+      {
+          if (pt == ROOK)
+          {
+              if (   (file_of(to) == file_of(enemyKing) || rank_of(to) == rank_of(enemyKing)
+                      || more_than_one(diagonal_lines() & (to | enemyKing)))
+                  && !(between_bb(to, enemyKing) & ~SquareBB[enemyKing] & occupied))
+                  return true;
+          }
+          else if (pt == JANGGI_CANNON)
+          {
+              if (janggi_cannon_attacks_square(*this, enemyKing, occupied, ownJanggiCannons, janggiCannons))
+                  return true;
+          }
+          else if (pt == HORSE)
+          {
+              if (!(between_bb(enemyKing, to, HORSE) & occupied))
+                  return true;
+          }
+          else if (pt == JANGGI_ELEPHANT)
+          {
+              if (!(between_bb(enemyKing, to, JANGGI_ELEPHANT) & occupied))
+                  return true;
+          }
+          else if (pt == SOLDIER)
+          {
+              if (   (LeaperAttacks[sideToMove][SOLDIER][to] & enemyKing)
+                  || (more_than_one(diagonal_lines() & (to | enemyKing))
+                      && (LeaperAttacks[sideToMove][PAWN][to] & enemyKing)))
+                  return true;
+          }
+      }
+
+      if (   (blockers_for_king(~sideToMove) & from)
+          && (attackers_to(enemyKing, occupied, sideToMove, janggiCannons) & occupied))
+          return true;
+
+      if (   (janggi_cannon_screens(~sideToMove) & to)
+          && janggi_cannon_attacks_square(*this, enemyKing, occupied, ownJanggiCannons, janggiCannons))
+          return true;
+
+      return false;
+  }
+
   Bitboard occupied = (type_of(m) != DROP ? pieces() ^ from : pieces()) | to;
   Bitboard janggiCannons = pieces(JANGGI_CANNON);
   Bitboard ownJanggiCannons = pieces(sideToMove, JANGGI_CANNON);
@@ -1792,7 +1986,7 @@ bool Position::gives_check(Move m) const {
       if (type_of(m) != DROP && (blockers_for_king(~sideToMove) & from)
           && (attackers_to(square<KING>(~sideToMove), occupied, sideToMove, janggiCannons) & occupied))
           return true;
-      if ((st->janggiCannonScreenSquares[~sideToMove] & to)
+      if ((janggi_cannon_screens(~sideToMove) & to)
           && janggi_cannon_attacks_square(*this, square<KING>(~sideToMove),
                                           occupied, ownJanggiCannons, janggiCannons))
           return true;
@@ -1889,6 +2083,125 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
   if (thisThread)
       thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
 #endif
+
+  if (var->lazyCheckInfoJanggi)
+  {
+      Key k = st->key ^ Zobrist::side;
+
+      std::memcpy(static_cast<void*>(&newSt), static_cast<void*>(st), offsetof(StateInfo, key));
+      newSt.previous = st;
+      st = &newSt;
+      st->move = m;
+
+      ++gamePly;
+      ++st->rule50;
+      ++st->pliesFromNull;
+
+      st->accumulator.computed[WHITE] = false;
+      st->accumulator.computed[BLACK] = false;
+      auto& dp = st->dirtyPiece;
+
+      const Color us = sideToMove;
+      const Color them = ~us;
+      const Square from = from_sq(m);
+      const Square to = to_sq(m);
+
+      st->capturedpromoted = false;
+      st->unpromotedCapturedPiece = NO_PIECE;
+
+      if (from == to)
+      {
+          st->pass = true;
+          st->capturedPiece = NO_PIECE;
+          if (Eval::useNNUE)
+          {
+              dp.dirty_num = 0;
+              dp.piece[0] = NO_PIECE;
+          }
+          st->key = k;
+          st->checkersBB = 0;
+      }
+      else
+      {
+          st->pass = false;
+          const Piece pc = board[from];
+          const Piece captured = board[to];
+          st->capturedPiece = captured;
+
+          if (captured)
+          {
+              st->nonPawnMaterial[them] -= PieceValue[MG][captured];
+              if (Eval::useNNUE)
+              {
+                  dp.dirty_num = 2;
+                  dp.piece[1] = captured;
+                  dp.from[1] = to;
+                  dp.to[1] = SQ_NONE;
+                  dp.handPiece[1] = NO_PIECE;
+              }
+              byTypeBB[ALL_PIECES] ^= to;
+              byTypeBB[type_of(captured)] ^= to;
+              byColorBB[them] ^= to;
+              pieceCount[captured]--;
+              pieceCount[make_piece(them, ALL_PIECES)]--;
+              psq -= PSQT::psq[captured][to];
+
+              k ^= Zobrist::psq[captured][to];
+              st->materialKey ^= Zobrist::psq[captured][pieceCount[captured]];
+              st->rule50 = 0;
+          }
+          else if (Eval::useNNUE)
+              dp.dirty_num = 1;
+
+          k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+
+          if (Eval::useNNUE)
+          {
+              dp.piece[0] = pc;
+              dp.from[0] = from;
+              dp.to[0] = to;
+          }
+
+          const Bitboard fromTo = square_bb(from) ^ to;
+          byTypeBB[ALL_PIECES] ^= fromTo;
+          byTypeBB[type_of(pc)] ^= fromTo;
+          byColorBB[us] ^= fromTo;
+          board[from] = NO_PIECE;
+          board[to] = pc;
+          psq += PSQT::psq[pc][to] - PSQT::psq[pc][from];
+
+          st->key = k;
+          st->checkersBB = givesCheck ? (attackers_to(square<KING>(them), us) & pieces(us)) : Bitboard(0);
+          assert(givesCheck == bool(st->checkersBB));
+      }
+
+      sideToMove = them;
+      st->blockersComputed = 0;
+      st->nonSlidingRiders = pieces(JANGGI_CANNON) | pieces(HORSE) | pieces(JANGGI_ELEPHANT);
+      st->shak = false;
+      st->bikjang = false;
+      st->chased = 0;
+      st->legalCapture = NO_VALUE;
+
+      st->repetition = 0;
+      const int end = std::min(st->rule50, st->pliesFromNull);
+      if (end >= 4)
+      {
+          StateInfo* stp = st->previous->previous;
+          for (int i = 4; i <= end; i += 2)
+          {
+              stp = stp->previous->previous;
+              if (stp->key == st->key)
+              {
+                  st->repetition = stp->repetition ? -i : i;
+                  break;
+              }
+          }
+      }
+
+      assert(pos_is_ok());
+      return;
+  }
   Key k = st->key ^ Zobrist::side;
 
   // Copy some fields of the old state to our new StateInfo object except the
@@ -2502,6 +2815,39 @@ void Position::undo_move(Move m) {
 
   assert(is_ok(m));
 
+  if (var->lazyCheckInfoJanggi)
+  {
+      sideToMove = ~sideToMove;
+      const Square from = from_sq(m);
+      const Square to = to_sq(m);
+      if (from != to)
+      {
+          const Piece pc = board[to];
+          const Bitboard fromTo = square_bb(to) ^ from;
+          byTypeBB[ALL_PIECES] ^= fromTo;
+          byTypeBB[type_of(pc)] ^= fromTo;
+          byColorBB[color_of(pc)] ^= fromTo;
+          board[to] = NO_PIECE;
+          board[from] = pc;
+          psq += PSQT::psq[pc][from] - PSQT::psq[pc][to];
+
+          if (const Piece cap = st->capturedPiece)
+          {
+              board[to] = cap;
+              byTypeBB[ALL_PIECES] |= to;
+              byTypeBB[type_of(cap)] |= to;
+              byColorBB[color_of(cap)] |= to;
+              pieceCount[cap]++;
+              pieceCount[make_piece(color_of(cap), ALL_PIECES)]++;
+              psq += PSQT::psq[cap][to];
+          }
+      }
+      st = st->previous;
+      --gamePly;
+      assert(pos_is_ok());
+      return;
+  }
+
   sideToMove = ~sideToMove;
 
   Color us = sideToMove;
@@ -2695,7 +3041,13 @@ void Position::do_null_move(StateInfo& newSt) {
 
   sideToMove = ~sideToMove;
 
-  set_check_info(st);
+  if (var->lazyCheckInfoJanggi)
+  {
+      st->legalCapture = NO_VALUE;
+      st->shak = false;
+  }
+  else
+      set_check_info(st);
 
   st->repetition = 0;
 
@@ -2719,6 +3071,20 @@ void Position::undo_null_move() {
 /// en passant and promotions.
 
 Key Position::key_after(Move m) const {
+
+  if (var->pureJanggi)
+  {
+      const Square from = from_sq(m);
+      const Square to = to_sq(m);
+      Key k = st->key ^ Zobrist::side;
+      if (from == to)
+          return k;
+      const Piece pc = board[from];
+      const Piece cap = board[to];
+      if (cap)
+          k ^= Zobrist::psq[cap][to];
+      return k ^ Zobrist::psq[pc][to] ^ Zobrist::psq[pc][from];
+  }
 
   Square from = from_sq(m);
   Square to = to_sq(m);
@@ -2883,49 +3249,157 @@ bool Position::see_ge(Move m, Value threshold) const {
   // blocking legs of horses/elephants make ordinary chess X-rays invalid.
   if (is_janggi_material_variant(*this) && type_of(m) == NORMAL)
   {
+      static const std::array<PieceType, 6> janggiSeeOrder = [] {
+          std::array<PieceType, 6> order = {
+              SOLDIER, WAZIR, JANGGI_ELEPHANT, HORSE, JANGGI_CANNON, ROOK
+          };
+          std::stable_sort(order.begin(), order.end(), [](PieceType a, PieceType b) {
+              return PieceValue[MG][a] < PieceValue[MG][b];
+          });
+          return order;
+      }();
+
       Bitboard exchangeOcc = (pieces() ^ from) ^ to;
-      // The target square is intentionally absent from exchangeOcc. Keep a
-      // matching live-cannon mask so Cannon screens are recalculated after
-      // each hypothetical capture rather than using the original position.
       Bitboard exchangeCannons = pieces(JANGGI_CANNON) & exchangeOcc;
       Color exchangeSide = color_of(moved_piece(m));
-      Piece occupant = moved_piece(m); // The moving piece initially on 'to'.
+      Piece occupant = moved_piece(m);
       int exchangeResult = 1;
       int exchangeSwap = swap;
+      const bool toOnDiag = bool(diagonal_lines() & to);
+
+      auto find_cheapest = [&](Color side, Bitboard occ, Bitboard cannons, bool occIsCannon, Square& outSq, Value& outVal) -> bool {
+          const Bitboard pinned = (pinners(~side) & occ) ? blockers_for_king(side) : Bitboard(0);
+          const Bitboard liveSide = pieces(side) & occ & ~pinned;
+
+          for (PieceType pt : janggiSeeOrder)
+          {
+              if (pt == JANGGI_CANNON && occIsCannon)
+                  continue;
+              const Bitboard pool = liveSide & pieces(pt);
+              if (!pool)
+                  continue;
+
+              Bitboard att = 0;
+              if (pt == SOLDIER)
+              {
+                  att = LeaperAttacks[~side][SOLDIER][to] & pool;
+                  if (toOnDiag)
+                      att |= LeaperAttacks[~side][PAWN][to] & diagonal_lines() & pool;
+                  if (var->soldierPromotionRank != RANK_1
+                      && att && relative_rank(side, to, max_rank()) < var->soldierPromotionRank)
+                      att &= PseudoAttacks[~side][SHOGI_PAWN][to];
+              }
+              else if (pt == WAZIR)
+              {
+                  if (board_bb(side, WAZIR) & to)
+                  {
+                      att = LeaperAttacks[~side][WAZIR][to] & pool;
+                      if (toOnDiag)
+                          att |= LeaperAttacks[~side][FERS][to] & diagonal_lines() & pool;
+                  }
+              }
+              else if (pt == HORSE)
+              {
+                  Bitboard cand = PseudoAttacks[~side][HORSE][to] & pool;
+                  while (cand)
+                  {
+                      const Square sq = pop_lsb(cand);
+                      if (!(between_bb(to, sq, HORSE) & occ))
+                      {
+                          outSq = sq;
+                          outVal = PieceValue[MG][HORSE];
+                          return true;
+                      }
+                  }
+                  continue;
+              }
+              else if (pt == JANGGI_ELEPHANT)
+              {
+                  Bitboard cand = PseudoAttacks[~side][JANGGI_ELEPHANT][to] & pool;
+                  while (cand)
+                  {
+                      const Square sq = pop_lsb(cand);
+                      if (!(between_bb(to, sq, JANGGI_ELEPHANT) & occ))
+                      {
+                          outSq = sq;
+                          outVal = PieceValue[MG][JANGGI_ELEPHANT];
+                          return true;
+                      }
+                  }
+                  continue;
+              }
+              else if (pt == JANGGI_CANNON)
+              {
+                  if (pool & rank_bb(to))
+                  {
+                      const Bitboard hc = rider_attacks_bb<RIDER_CANNON_H>(to, occ) & pool;
+                      if (hc)
+                          att |= hc & rider_attacks_bb<RIDER_CANNON_H>(to, occ & ~cannons);
+                  }
+                  if (pool & file_bb(to))
+                  {
+                      const Bitboard vc = rider_attacks_bb<RIDER_CANNON_V>(to, occ) & pool;
+                      if (vc)
+                          att |= vc & rider_attacks_bb<RIDER_CANNON_V>(to, occ & ~cannons);
+                  }
+                  if (toOnDiag && (pool & diagonal_lines()))
+                  {
+                      const Bitboard dc = rider_attacks_bb<RIDER_CANNON_DIAG>(to, occ) & diagonal_lines() & pool;
+                      if (dc)
+                          att |= dc & rider_attacks_bb<RIDER_CANNON_DIAG>(to, occ & ~cannons);
+                  }
+              }
+              else // ROOK
+              {
+                  if (pool & rank_bb(to))
+                      att |= rider_attacks_bb<RIDER_ROOK_H>(to, occ) & pool;
+                  if (pool & file_bb(to))
+                      att |= rider_attacks_bb<RIDER_ROOK_V>(to, occ) & pool;
+                  if (toOnDiag && (pool & diagonal_lines()))
+                      att |= rider_attacks_bb<RIDER_BISHOP>(to, occ) & diagonal_lines() & pool;
+              }
+
+              if (att)
+              {
+                  outSq = lsb(att);
+                  outVal = PieceValue[MG][pt];
+                  return true;
+              }
+          }
+
+          if (board_bb(side, KING) & to)
+          {
+              const Bitboard kpool = liveSide & pieces(KING);
+              if (kpool)
+              {
+                  Bitboard katt = LeaperAttacks[~side][king_type()][to] & kpool;
+                  if (toOnDiag && king_type() == WAZIR)
+                      katt |= LeaperAttacks[~side][FERS][to] & diagonal_lines() & kpool;
+                  if (katt)
+                  {
+                      outSq = lsb(katt);
+                      outVal = PieceValue[MG][KING];
+                      return true;
+                  }
+              }
+          }
+          return false;
+      };
 
       while (true)
       {
           exchangeSide = ~exchangeSide;
-          Bitboard candidates = attackers_to(to, exchangeOcc, exchangeSide, exchangeCannons)
-                                & pieces(exchangeSide) & exchangeOcc;
-          // Janggi cannons cannot capture another cannon.
-          if (type_of(occupant) == JANGGI_CANNON)
-              candidates &= ~pieces(exchangeSide, JANGGI_CANNON);
-          if (pinners(~exchangeSide) & exchangeOcc)
-              candidates &= ~blockers_for_king(exchangeSide);
-          if (!candidates)
-              break;
-
           Square cheapest = SQ_NONE;
           Value cheapestValue = VALUE_INFINITE;
-          Bitboard nonKing = candidates & ~pieces(KING);
-          Bitboard selectable = nonKing ? nonKing : candidates;
-          while (selectable)
-          {
-              Square attackerSquare = pop_lsb(selectable);
-              const Value attackerValue = PieceValue[MG][piece_on(attackerSquare)];
-              if (attackerValue < cheapestValue)
-                  cheapestValue = attackerValue, cheapest = attackerSquare;
-          }
-          if (cheapest == SQ_NONE)
+          if (!find_cheapest(exchangeSide, exchangeOcc, exchangeCannons,
+                             type_of(occupant) == JANGGI_CANNON, cheapest, cheapestValue))
               break;
 
           exchangeResult ^= 1;
-          // A king capture is only valid if the square cannot be recaptured.
           if (type_of(piece_on(cheapest)) == KING)
           {
-              Bitboard afterKing = exchangeOcc ^ SquareBB[cheapest];
-              Bitboard afterKingCannons = exchangeCannons & afterKing;
+              const Bitboard afterKing = exchangeOcc ^ SquareBB[cheapest];
+              const Bitboard afterKingCannons = exchangeCannons & afterKing;
               return (attackers_to(to, afterKing, ~exchangeSide, afterKingCannons)
                         & pieces(~exchangeSide) & afterKing) ? exchangeResult ^ 1 : exchangeResult;
           }
@@ -3085,11 +3559,13 @@ bool Position::is_optional_game_end(Value& result, int ply, int countStarted) co
       if (end >= 4)
       {
           StateInfo* stp = st->previous->previous;
-          int moveRepetition = var->moveRepetitionIllegal
-                               && type_of(st->move) == NORMAL
-                               && !st->previous->checkersBB && !stp->previous->checkersBB
-                               && (board_bb(~side_to_move(), type_of(piece_on(to_sq(st->move)))) & board_bb(side_to_move(), KING))
-                               ? (stp->move == reverse_move(st->move) ? 2 : is_pass(stp->move) ? 1 : 0) : 0;
+          int moveRepetition = 0;
+          if (   var->moveRepetitionIllegal
+              && type_of(st->move) == NORMAL
+              && (stp->move == reverse_move(st->move) || is_pass(stp->move))
+              && !st->previous->checkersBB && !stp->previous->checkersBB
+              && (board_bb(~side_to_move(), type_of(piece_on(to_sq(st->move)))) & board_bb(side_to_move(), KING)))
+              moveRepetition = stp->move == reverse_move(st->move) ? 2 : 1;
 
           // do_move() already records whether the current position occurred
           // earlier. If it did not, and no Janggi move-repetition sequence can
@@ -3217,6 +3693,16 @@ bool Position::is_optional_game_end(Value& result, int ply, int countStarted) co
 
 
 bool Position::is_immediate_game_end(Value& result, int ply) const {
+
+  if (var->lazyCheckInfoJanggi && !tsumeMode)
+  {
+      if (st->pliesFromNull > 0 && st->pass && st->previous->pass)
+      {
+          result = convert_mate_value(material_counting_result(), ply);
+          return true;
+      }
+      return false;
+  }
 
   // Extinction
   // Extinction does not apply for pseudo-royal pieces, because they can not be captured

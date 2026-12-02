@@ -1300,6 +1300,7 @@ moves_loop: // When in check, search starts from here
                                                                 [to_sq(move)];
 
       // Step 15. Make the move
+      prefetch(TT.first_entry(pos.key_after(move)));
       pos.do_move(move, st, givesCheck);
 
       // Step 16. Late moves reduction / extension (LMR, ~200 Elo)

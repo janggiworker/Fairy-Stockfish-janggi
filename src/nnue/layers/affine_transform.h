@@ -264,10 +264,14 @@ namespace Stockfish::Eval::NNUE::Layers {
       if constexpr (OutputDimensions % OutputSimdWidth == 0)
       {
           constexpr IndexType NumChunks = InputDimensions / 4;
+          constexpr IndexType NumOutRegs = OutputDimensions / OutputSimdWidth;
 
           const auto input32 = reinterpret_cast<const std::int32_t*>(input);
           vec_t* outptr = reinterpret_cast<vec_t*>(output);
-          std::memcpy(output, biases, OutputDimensions * sizeof(OutputType));
+          vec_t acc[NumOutRegs];
+          const auto* biasVec = reinterpret_cast<const vec_t*>(biases);
+          for (IndexType j = 0; j < NumOutRegs; ++j)
+              acc[j] = biasVec[j];
 
           for (int i = 0; i < (int)NumChunks - 3; i += 4)
           {
@@ -279,9 +283,11 @@ namespace Stockfish::Eval::NNUE::Layers {
               const auto col1 = reinterpret_cast<const vec_t*>(&weights[(i + 1) * OutputDimensions * 4]);
               const auto col2 = reinterpret_cast<const vec_t*>(&weights[(i + 2) * OutputDimensions * 4]);
               const auto col3 = reinterpret_cast<const vec_t*>(&weights[(i + 3) * OutputDimensions * 4]);
-              for (int j = 0; j * OutputSimdWidth < OutputDimensions; ++j)
-                  vec_add_dpbusd_32x4(outptr[j], in0, col0[j], in1, col1[j], in2, col2[j], in3, col3[j]);
+              for (IndexType j = 0; j < NumOutRegs; ++j)
+                  vec_add_dpbusd_32x4(acc[j], in0, col0[j], in1, col1[j], in2, col2[j], in3, col3[j]);
           }
+          for (IndexType j = 0; j < NumOutRegs; ++j)
+              outptr[j] = acc[j];
       }
       else if constexpr (OutputDimensions == 1)
       {

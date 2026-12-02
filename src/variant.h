@@ -169,6 +169,8 @@ struct Variant {
   bool fastAttacks2 = true;
   bool fastAttacksXiangqi = true;
   bool fastAttacksJanggi = true;
+  bool pureJanggi = false;
+  bool lazyCheckInfoJanggi = false;
   bool fastLegal = true;
   std::string nnueAlias = "";
   PieceType nnueKing = KING;

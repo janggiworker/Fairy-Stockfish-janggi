@@ -118,6 +118,7 @@ extern RiderType MoveRiderTypes[2][PIECE_TYPE_NB];
 
 #ifdef LARGEBOARDS
 int popcount(Bitboard b); // required for 128 bit pext
+int popcount(PieceSet ps);
 #endif
 
 /// Magic holds all magic bitboards relevant data for a single square

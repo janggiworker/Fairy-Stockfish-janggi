@@ -104,23 +104,64 @@ void MovePicker::score() {
 
   static_assert(Type == CAPTURES || Type == QUIETS || Type == EVASIONS, "Wrong type");
 
-  // Janggi never gates new pieces: skip the otherwise redundant gate-history
-  // memory access on every sorted move. Preserve generic behavior elsewhere.
   const bool janggi = use_janggi_history(pos);
+  const Color us = pos.side_to_move();
+
+  if (janggi)
+  {
+      const auto& mh = (*mainHistory)[us];
+      const int lphMult = ply < MAX_LPH ? std::min(4, depth / 3) : 0;
+      const PieceToHistory& ch0 = *continuationHistory[0];
+      const PieceToHistory& ch1 = *continuationHistory[1];
+      const PieceToHistory& ch3 = *continuationHistory[3];
+      const PieceToHistory& ch5 = *continuationHistory[5];
+      for (auto& m : *this)
+      {
+          const Square to = to_sq(m);
+          const Piece pc = pos.moved_piece(m);
+          if constexpr (Type == CAPTURES)
+          {
+              const Piece cap = pos.piece_on(to);
+              m.value = int(PieceValue[MG][cap]) * 6
+                      + (*captureHistory)[pc][to][type_of(cap)];
+          }
+          else if constexpr (Type == QUIETS)
+          {
+              const int slot = JanggiHistorySlots[pc];
+              const int ft = from_to(m);
+              m.value =      mh[ft]
+                       + 2 * ch0[slot][to]
+                       +     ch1[slot][to]
+                       +     ch3[slot][to]
+                       +     ch5[slot][to]
+                       + (lphMult ? lphMult * (*lowPlyHistory)[ply][ft] : 0);
+          }
+          else // Type == EVASIONS
+          {
+              if (pos.capture(m))
+                  m.value = PieceValue[MG][pos.piece_on(to)] - Value(type_of(pc));
+              else
+                  m.value =      mh[from_to(m)]
+                           + 2 * ch0[JanggiHistorySlots[pc]][to]
+                           - (1 << 28);
+          }
+      }
+      return;
+  }
 
   for (auto& m : *this)
       if constexpr (Type == CAPTURES)
           m.value =  int(PieceValue[MG][pos.piece_on(to_sq(m))]) * 6
-                   + (janggi ? 0 : (*gateHistory)[pos.side_to_move()][gating_square(m)])
+                   + (*gateHistory)[us][gating_square(m)]
                    + (*captureHistory)[pos.moved_piece(m)][to_sq(m)][type_of(pos.piece_on(to_sq(m)))];
 
       else if constexpr (Type == QUIETS)
-          m.value =      (*mainHistory)[pos.side_to_move()][from_to(m)]
-                   +     (janggi ? 0 : (*gateHistory)[pos.side_to_move()][gating_square(m)])
-                   + 2 * (*continuationHistory[0])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
-                   +     (*continuationHistory[1])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
-                   +     (*continuationHistory[3])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
-                   +     (*continuationHistory[5])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
+          m.value =      (*mainHistory)[us][from_to(m)]
+                   +     (*gateHistory)[us][gating_square(m)]
+                   + 2 * (*continuationHistory[0])[HistorySlots[pos.moved_piece(m)]][to_sq(m)]
+                   +     (*continuationHistory[1])[HistorySlots[pos.moved_piece(m)]][to_sq(m)]
+                   +     (*continuationHistory[3])[HistorySlots[pos.moved_piece(m)]][to_sq(m)]
+                   +     (*continuationHistory[5])[HistorySlots[pos.moved_piece(m)]][to_sq(m)]
                    + (ply < MAX_LPH ? std::min(4, depth / 3) * (*lowPlyHistory)[ply][from_to(m)] : 0);
 
       else // Type == EVASIONS
@@ -129,8 +170,8 @@ void MovePicker::score() {
               m.value =  PieceValue[MG][pos.piece_on(to_sq(m))]
                        - Value(type_of(pos.moved_piece(m)));
           else
-              m.value =      (*mainHistory)[pos.side_to_move()][from_to(m)]
-                       + 2 * (*continuationHistory[0])[history_slot(pos.moved_piece(m), janggi)][to_sq(m)]
+              m.value =      (*mainHistory)[us][from_to(m)]
+                       + 2 * (*continuationHistory[0])[HistorySlots[pos.moved_piece(m)]][to_sq(m)]
                        - (1 << 28);
       }
 }

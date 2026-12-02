@@ -2010,6 +2010,47 @@ Variant* Variant::conclude() {
     fastAttacksJanggi =  !(pieceTypes & ~JANGGI_PIECES)
                        && kingType == WAZIR
                        && !cambodianMoves;
+    {
+        constexpr PieceSet JanggiExactTypes = piece_set(ROOK) | piece_set(SOLDIER)
+                                            | piece_set(WAZIR) | piece_set(KING)
+                                            | piece_set(JANGGI_CANNON) | piece_set(HORSE)
+                                            | piece_set(JANGGI_ELEPHANT);
+        bool anyPieceProm = false;
+        for (PieceSet ps = pieceTypes; ps;)
+            if (promotedPieceType[pop_lsb(ps)] != NO_PIECE_TYPE)
+                anyPieceProm = true;
+        pureJanggi =  fastAttacksJanggi
+                   && pieceTypes == JanggiExactTypes
+                   && materialCounting == JANGGI_MATERIAL
+                   && soldierPromotionRank == RANK_1
+                   && mobilityRegion[WHITE][WAZIR] == mobilityRegion[WHITE][KING]
+                   && mobilityRegion[BLACK][WAZIR] == mobilityRegion[BLACK][KING]
+                   && !mobilityRegion[WHITE][ROOK] && !mobilityRegion[BLACK][ROOK]
+                   && !mobilityRegion[WHITE][JANGGI_CANNON] && !mobilityRegion[BLACK][JANGGI_CANNON]
+                   && !mobilityRegion[WHITE][HORSE] && !mobilityRegion[BLACK][HORSE]
+                   && !mobilityRegion[WHITE][JANGGI_ELEPHANT] && !mobilityRegion[BLACK][JANGGI_ELEPHANT]
+                   && !mobilityRegion[WHITE][SOLDIER] && !mobilityRegion[BLACK][SOLDIER]
+                   && !castling && !doubleStep
+                   && !mustCapture && !mustDrop && !pieceDrops && !capturesToHand
+                   && !gating && !seirawanGating && wallingRule == NO_WALLING
+                   && !flipEnclosedPieces && !checkCounting
+                   && !connectN && !connectNxN && !collinearN
+                   && !connectRegion1[WHITE] && !connectRegion1[BLACK]
+                   && !flagRegion[WHITE] && !flagRegion[BLACK]
+                   && !blastOnCapture && !petrifyOnCaptureTypes && !mutuallyImmuneTypes
+                   && !countingRule && !adjudicateFullBoard && !twoBoards
+                   && extinctionValue == VALUE_NONE && !extinctionPseudoRoyal
+                   && checking && !flyingGeneral && !makpongRule && !immobilityIllegal
+                   && !passOnStalemate[WHITE] && !passOnStalemate[BLACK]
+                   && !sittuyinPromotion && !pieceDemotion && !anyPieceProm
+                   && !(promotionPawnTypes[WHITE] & pieceTypes)
+                   && !(promotionPawnTypes[BLACK] & pieceTypes)
+                   && !(enPassantTypes[WHITE] & pieceTypes)
+                   && !(enPassantTypes[BLACK] & pieceTypes)
+                   && !(nMoveRuleTypes[WHITE] & pieceTypes)
+                   && !(nMoveRuleTypes[BLACK] & pieceTypes);
+        lazyCheckInfoJanggi = pureJanggi && !bikjangRule && !chasingRule && !shatarMateRule;
+    }
     // Only moving a pinned piece can expose the king to an attack
     fastLegal =  kingType == KING
                && !restrictedMobility

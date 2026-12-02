@@ -35,7 +35,7 @@
 namespace Stockfish::Eval::NNUE {
 
   // Input feature converter
-  LargePagePtr<FeatureTransformer> featureTransformer;
+  std::unique_ptr<FeatureTransformer> featureTransformer;
 
   // Evaluation function
   AlignedPtr<Network> network[LayerStacks];
@@ -85,7 +85,7 @@ namespace Stockfish::Eval::NNUE {
   // Initialize the evaluation function parameters
   void initialize() {
 
-    Detail::initialize(featureTransformer);
+    featureTransformer = std::make_unique<FeatureTransformer>();
     for (std::size_t i = 0; i < LayerStacks; ++i)
       Detail::initialize(network[i]);
   }

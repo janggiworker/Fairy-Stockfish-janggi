@@ -24,7 +24,12 @@
 #include "nnue_common.h"
 #include "nnue_architecture.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstring> // std::memset()
+#include <memory>
+#include "../thread.h"
 
 namespace Stockfish::Eval::NNUE {
 
@@ -197,9 +202,18 @@ namespace Stockfish::Eval::NNUE {
     // Read network parameters
     bool read_parameters(std::istream& stream) {
 
+      const std::size_t dims = std::max<std::size_t>(1, FeatureSet::get_dimensions());
+      weightsBuf.reset(reinterpret_cast<WeightType*>(aligned_large_pages_alloc(HalfDimensions * dims * sizeof(WeightType))));
+      psqtWeightsBuf.reset(reinterpret_cast<PSQTWeightType*>(aligned_large_pages_alloc(PSQTBuckets * dims * sizeof(PSQTWeightType))));
+      weights = weightsBuf.get();
+      psqtWeights = psqtWeightsBuf.get();
+
       read_little_endian<BiasType      >(stream, biases     , HalfDimensions                  );
-      read_little_endian<WeightType    >(stream, weights    , HalfDimensions * FeatureSet::get_dimensions());
-      read_little_endian<PSQTWeightType>(stream, psqtWeights, PSQTBuckets    * FeatureSet::get_dimensions());
+      read_little_endian<WeightType    >(stream, weights    , HalfDimensions * dims);
+      read_little_endian<PSQTWeightType>(stream, psqtWeights, PSQTBuckets    * dims);
+
+      if (!stream.fail())
+        net_generation().fetch_add(1, std::memory_order_relaxed);
 
       return !stream.fail();
     }
@@ -415,6 +429,58 @@ namespace Stockfish::Eval::NNUE {
         next->accumulator.computed[perspective] = true;
         pos.state()->accumulator.computed[perspective] = true;
 
+  #ifdef VECTOR
+        if (next == pos.state())
+        {
+          constexpr IndexType NumVecs = HalfDimensions * sizeof(BiasType) / sizeof(vec_t);
+          constexpr IndexType NumPsqtVecs = PSQTBuckets * sizeof(PSQTWeightType) / sizeof(psqt_vec_t);
+          const auto* srcAcc  = reinterpret_cast<const vec_t*>(st->accumulator.accumulation[perspective]);
+          auto*       dstAcc  = reinterpret_cast<vec_t*>(next->accumulator.accumulation[perspective]);
+          const auto* srcPsqt = reinterpret_cast<const psqt_vec_t*>(st->accumulator.psqtAccumulation[perspective]);
+          auto*       dstPsqt = reinterpret_cast<psqt_vec_t*>(next->accumulator.psqtAccumulation[perspective]);
+
+          const std::size_t nRem = removed[0].size();
+          const std::size_t nAdd = added[0].size();
+
+          if (nRem == 0 && nAdd == 0)
+          {
+            std::memcpy(dstAcc, srcAcc, sizeof(st->accumulator.accumulation[perspective]));
+            std::memcpy(dstPsqt, srcPsqt, sizeof(st->accumulator.psqtAccumulation[perspective]));
+            return;
+          }
+          if (nRem == 1 && nAdd == 1)
+          {
+            const IndexType r0 = removed[0][0], a0 = added[0][0];
+            const auto* wRem0 = reinterpret_cast<const vec_t*>(&weights[HalfDimensions * r0]);
+            const auto* wAdd0 = reinterpret_cast<const vec_t*>(&weights[HalfDimensions * a0]);
+            for (IndexType k = 0; k < NumVecs; ++k)
+              vec_store(&dstAcc[k], vec_add_16(vec_sub_16(vec_load(&srcAcc[k]), wRem0[k]), wAdd0[k]));
+
+            const auto* pRem0 = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[PSQTBuckets * r0]);
+            const auto* pAdd0 = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[PSQTBuckets * a0]);
+            for (IndexType k = 0; k < NumPsqtVecs; ++k)
+              vec_store_psqt(&dstPsqt[k], vec_add_psqt_32(vec_sub_psqt_32(vec_load_psqt(&srcPsqt[k]), pRem0[k]), pAdd0[k]));
+            return;
+          }
+          if (nRem == 2 && nAdd == 1)
+          {
+            const IndexType r0 = removed[0][0], r1 = removed[0][1], a0 = added[0][0];
+            const auto* wRem0 = reinterpret_cast<const vec_t*>(&weights[HalfDimensions * r0]);
+            const auto* wRem1 = reinterpret_cast<const vec_t*>(&weights[HalfDimensions * r1]);
+            const auto* wAdd0 = reinterpret_cast<const vec_t*>(&weights[HalfDimensions * a0]);
+            for (IndexType k = 0; k < NumVecs; ++k)
+              vec_store(&dstAcc[k], vec_add_16(vec_sub_16(vec_sub_16(vec_load(&srcAcc[k]), wRem0[k]), wRem1[k]), wAdd0[k]));
+
+            const auto* pRem0 = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[PSQTBuckets * r0]);
+            const auto* pRem1 = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[PSQTBuckets * r1]);
+            const auto* pAdd0 = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[PSQTBuckets * a0]);
+            for (IndexType k = 0; k < NumPsqtVecs; ++k)
+              vec_store_psqt(&dstPsqt[k], vec_add_psqt_32(vec_sub_psqt_32(vec_sub_psqt_32(vec_load_psqt(&srcPsqt[k]), pRem0[k]), pRem1[k]), pAdd0[k]));
+            return;
+          }
+        }
+  #endif
+
         // Now update the accumulators listed in states_to_update[], where the last element is a sentinel.
         StateInfo *states_to_update[3] =
           { next, next == pos.state() ? nullptr : pos.state(), nullptr };
@@ -531,9 +597,196 @@ namespace Stockfish::Eval::NNUE {
       }
       else
       {
-        // Refresh the accumulator
+        // Refresh the accumulator (Thread-embedded 9-square palace FinnyTable — ZERO thread_local)
         auto& accumulator = pos.state()->accumulator;
         accumulator.computed[perspective] = true;
+
+        Thread* th = pos.this_thread();
+        if (th && th->finnyTable && !pos.nnue_use_pockets() && !pos.flip_enclosed_pieces())
+        {
+          const Square finnyKsq = pos.nnue_king_square(perspective);
+          const int slot = (finnyKsq == SQ_NONE) ? 0 : (((rank_of(finnyKsq) & 3) << 2) | (file_of(finnyKsq) & 3));
+          FinnyEntry& entry = th->finnyTable->entries[perspective][slot];
+          const std::uint64_t curGen = net_generation().load(std::memory_order_relaxed);
+          const Bitboard currOccupied = pos.pieces(WHITE) | pos.pieces(BLACK);
+
+          if (entry.netGen == curGen && entry.variant == pos.variant() && entry.ksq == finnyKsq)
+          {
+            IndexList removed, added;
+            FeatureSet::append_diff_indices(pos, perspective, entry.occupied, entry.janggiBB, entry.board, removed, added);
+            entry.occupied = currOccupied;
+
+            if (!removed.size() && !added.size())
+            {
+              std::memcpy(accumulator.accumulation[perspective], entry.accumulation, sizeof(entry.accumulation));
+              std::memcpy(accumulator.psqtAccumulation[perspective], entry.psqtAccumulation, sizeof(entry.psqtAccumulation));
+            }
+            else
+            {
+  #ifdef VECTOR
+              for (IndexType j = 0; j < HalfDimensions / TileHeight; ++j)
+              {
+                auto entryTile = reinterpret_cast<vec_t*>(&entry.accumulation[j * TileHeight]);
+                for (IndexType k = 0; k < NumRegs; ++k)
+                  acc[k] = vec_load(&entryTile[k]);
+
+                for (const auto index : removed)
+                {
+                  const IndexType offset = HalfDimensions * index + j * TileHeight;
+                  auto column = reinterpret_cast<const vec_t*>(&weights[offset]);
+                  for (IndexType k = 0; k < NumRegs; ++k)
+                    acc[k] = vec_sub_16(acc[k], column[k]);
+                }
+                for (const auto index : added)
+                {
+                  const IndexType offset = HalfDimensions * index + j * TileHeight;
+                  auto column = reinterpret_cast<const vec_t*>(&weights[offset]);
+                  for (IndexType k = 0; k < NumRegs; ++k)
+                    acc[k] = vec_add_16(acc[k], column[k]);
+                }
+
+                auto accTile = reinterpret_cast<vec_t*>(&accumulator.accumulation[perspective][j * TileHeight]);
+                for (IndexType k = 0; k < NumRegs; ++k)
+                {
+                  vec_store(&entryTile[k], acc[k]);
+                  vec_store(&accTile[k], acc[k]);
+                }
+              }
+
+              for (IndexType j = 0; j < PSQTBuckets / PsqtTileHeight; ++j)
+              {
+                auto entryPsqt = reinterpret_cast<psqt_vec_t*>(&entry.psqtAccumulation[j * PsqtTileHeight]);
+                for (std::size_t k = 0; k < NumPsqtRegs; ++k)
+                  psqt[k] = vec_load_psqt(&entryPsqt[k]);
+
+                for (const auto index : removed)
+                {
+                  const IndexType offset = PSQTBuckets * index + j * PsqtTileHeight;
+                  auto colPsqt = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[offset]);
+                  for (std::size_t k = 0; k < NumPsqtRegs; ++k)
+                    psqt[k] = vec_sub_psqt_32(psqt[k], colPsqt[k]);
+                }
+                for (const auto index : added)
+                {
+                  const IndexType offset = PSQTBuckets * index + j * PsqtTileHeight;
+                  auto colPsqt = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[offset]);
+                  for (std::size_t k = 0; k < NumPsqtRegs; ++k)
+                    psqt[k] = vec_add_psqt_32(psqt[k], colPsqt[k]);
+                }
+
+                auto accPsqt = reinterpret_cast<psqt_vec_t*>(&accumulator.psqtAccumulation[perspective][j * PsqtTileHeight]);
+                for (std::size_t k = 0; k < NumPsqtRegs; ++k)
+                {
+                  vec_store_psqt(&entryPsqt[k], psqt[k]);
+                  vec_store_psqt(&accPsqt[k], psqt[k]);
+                }
+              }
+  #else
+              for (const auto index : removed)
+              {
+                const IndexType offset = HalfDimensions * index;
+                for (IndexType j = 0; j < HalfDimensions; ++j)
+                  entry.accumulation[j] -= weights[offset + j];
+                for (std::size_t k = 0; k < PSQTBuckets; ++k)
+                  entry.psqtAccumulation[k] -= psqtWeights[index * PSQTBuckets + k];
+              }
+              for (const auto index : added)
+              {
+                const IndexType offset = HalfDimensions * index;
+                for (IndexType j = 0; j < HalfDimensions; ++j)
+                  entry.accumulation[j] += weights[offset + j];
+                for (std::size_t k = 0; k < PSQTBuckets; ++k)
+                  entry.psqtAccumulation[k] += psqtWeights[index * PSQTBuckets + k];
+              }
+              std::memcpy(accumulator.accumulation[perspective], entry.accumulation, sizeof(entry.accumulation));
+              std::memcpy(accumulator.psqtAccumulation[perspective], entry.psqtAccumulation, sizeof(entry.psqtAccumulation));
+  #endif
+            }
+            return;
+          }
+          else
+          {
+            IndexList active;
+            FeatureSet::append_active_indices(pos, perspective, active);
+  #ifdef VECTOR
+            for (IndexType j = 0; j < HalfDimensions / TileHeight; ++j)
+            {
+              auto biasesTile = reinterpret_cast<const vec_t*>(&biases[j * TileHeight]);
+              for (IndexType k = 0; k < NumRegs; ++k)
+                acc[k] = biasesTile[k];
+              for (const auto index : active)
+              {
+                const IndexType offset = HalfDimensions * index + j * TileHeight;
+                auto column = reinterpret_cast<const vec_t*>(&weights[offset]);
+                for (unsigned k = 0; k < NumRegs; ++k)
+                  acc[k] = vec_add_16(acc[k], column[k]);
+              }
+              auto entryTile = reinterpret_cast<vec_t*>(&entry.accumulation[j * TileHeight]);
+              auto accTile = reinterpret_cast<vec_t*>(&accumulator.accumulation[perspective][j * TileHeight]);
+              for (unsigned k = 0; k < NumRegs; ++k)
+              {
+                vec_store(&entryTile[k], acc[k]);
+                vec_store(&accTile[k], acc[k]);
+              }
+            }
+            for (IndexType j = 0; j < PSQTBuckets / PsqtTileHeight; ++j)
+            {
+              for (std::size_t k = 0; k < NumPsqtRegs; ++k)
+                psqt[k] = vec_zero_psqt();
+              for (const auto index : active)
+              {
+                const IndexType offset = PSQTBuckets * index + j * PsqtTileHeight;
+                auto columnPsqt = reinterpret_cast<const psqt_vec_t*>(&psqtWeights[offset]);
+                for (std::size_t k = 0; k < NumPsqtRegs; ++k)
+                  psqt[k] = vec_add_psqt_32(psqt[k], columnPsqt[k]);
+              }
+              auto entryPsqt = reinterpret_cast<psqt_vec_t*>(&entry.psqtAccumulation[j * PsqtTileHeight]);
+              auto accTilePsqt = reinterpret_cast<psqt_vec_t*>(&accumulator.psqtAccumulation[perspective][j * PsqtTileHeight]);
+              for (std::size_t k = 0; k < NumPsqtRegs; ++k)
+              {
+                vec_store_psqt(&entryPsqt[k], psqt[k]);
+                vec_store_psqt(&accTilePsqt[k], psqt[k]);
+              }
+            }
+  #else
+            std::memcpy(entry.accumulation, biases, HalfDimensions * sizeof(BiasType));
+            std::memset(entry.psqtAccumulation, 0, sizeof(entry.psqtAccumulation));
+            for (const auto index : active)
+            {
+              const IndexType offset = HalfDimensions * index;
+              for (IndexType j = 0; j < HalfDimensions; ++j)
+                entry.accumulation[j] += weights[offset + j];
+              for (std::size_t k = 0; k < PSQTBuckets; ++k)
+                entry.psqtAccumulation[k] += psqtWeights[index * PSQTBuckets + k];
+            }
+            std::memcpy(accumulator.accumulation[perspective], entry.accumulation, sizeof(entry.accumulation));
+            std::memcpy(accumulator.psqtAccumulation[perspective], entry.psqtAccumulation, sizeof(entry.psqtAccumulation));
+  #endif
+            entry.occupied = currOccupied;
+            if (pos.pure_janggi())
+            {
+              entry.janggiBB[0] = pos.pieces(WHITE);
+              entry.janggiBB[1] = pos.pieces(BLACK);
+              entry.janggiBB[2] = pos.pieces(ROOK);
+              entry.janggiBB[3] = pos.pieces(JANGGI_CANNON);
+              entry.janggiBB[4] = pos.pieces(SOLDIER);
+              entry.janggiBB[5] = pos.pieces(HORSE);
+              entry.janggiBB[6] = pos.pieces(JANGGI_ELEPHANT);
+              entry.janggiBB[7] = pos.pieces(WAZIR);
+            }
+            Bitboard bb = currOccupied;
+            while (bb)
+            {
+              Square s = pop_lsb(bb);
+              entry.board[s] = static_cast<std::uint8_t>(pos.piece_on(s));
+            }
+            entry.ksq = finnyKsq;
+            entry.variant = pos.variant();
+            entry.netGen = curGen;
+            return;
+          }
+        }
+
         IndexList active;
         FeatureSet::append_active_indices(pos, perspective, active);
 
@@ -605,9 +858,19 @@ namespace Stockfish::Eval::NNUE {
   #endif
     }
 
-    alignas(CacheLineSize) BiasType biases[HalfDimensions];
-    alignas(CacheLineSize) WeightType weights[HalfDimensions * InputDimensions];
-    alignas(CacheLineSize) PSQTWeightType psqtWeights[InputDimensions * PSQTBuckets];
+    static std::atomic<std::uint64_t>& net_generation() {
+      static std::atomic<std::uint64_t> gen{1};
+      return gen;
+    }
+
+    struct LargePageDeleter {
+      void operator()(void* ptr) const { aligned_large_pages_free(ptr); }
+    };
+    alignas(CacheLineSize) BiasType biases[HalfDimensions] = {};
+    std::unique_ptr<WeightType, LargePageDeleter> weightsBuf;
+    std::unique_ptr<PSQTWeightType, LargePageDeleter> psqtWeightsBuf;
+    WeightType* weights = nullptr;
+    PSQTWeightType* psqtWeights = nullptr;
   };
 
 }  // namespace Stockfish::Eval::NNUE

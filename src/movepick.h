@@ -133,21 +133,27 @@ inline bool use_janggi_history(const Position& pos) {
     return pos.piece_types() == JanggiHistoryPieceTypes;
 }
 
-inline int history_slot(Piece pc, bool janggi = false) {
-    if (janggi && pc != NO_PIECE) {
+constexpr auto JanggiHistorySlots = [] {
+    std::array<uint8_t, PIECE_NB> slots = HistorySlots;
+    for (int pc = 1; pc < PIECE_NB; ++pc)
+    {
         const int colorOffset = (pc / PIECE_TYPE_NB) * PIECE_SLOTS;
-        switch (type_of(pc)) {
-        case JANGGI_CANNON:    return colorOffset + 1;
-        case SOLDIER:          return colorOffset + 2;
-        case HORSE:            return colorOffset + 3;
-        case ROOK:             return colorOffset + 4;
-        case JANGGI_ELEPHANT:  return colorOffset + 5;
-        case WAZIR:            return colorOffset + 6;
-        case KING:             return colorOffset + 7;
+        switch (pc % PIECE_TYPE_NB) {
+        case JANGGI_CANNON:    slots[pc] = uint8_t(colorOffset + 1); break;
+        case SOLDIER:          slots[pc] = uint8_t(colorOffset + 2); break;
+        case HORSE:            slots[pc] = uint8_t(colorOffset + 3); break;
+        case ROOK:             slots[pc] = uint8_t(colorOffset + 4); break;
+        case JANGGI_ELEPHANT:  slots[pc] = uint8_t(colorOffset + 5); break;
+        case WAZIR:            slots[pc] = uint8_t(colorOffset + 6); break;
+        case KING:             slots[pc] = uint8_t(colorOffset + 7); break;
         default:               break;
         }
     }
-    return HistorySlots[pc];
+    return slots;
+}();
+
+inline int history_slot(Piece pc, bool janggi = false) {
+    return janggi ? JanggiHistorySlots[pc] : HistorySlots[pc];
 }
 
 /// MovePicker class is used to pick one pseudo-legal move at a time from the

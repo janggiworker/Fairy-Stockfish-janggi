@@ -81,7 +81,7 @@
 #if defined(USE_PEXT)
 #  include <immintrin.h> // Header for _pext_u64() intrinsic
 #  ifdef LARGEBOARDS
-#    define pext(b, m) (_pext_u64(b, m) ^ (_pext_u64(b >> 64, m >> 64) << popcount((m << 64) >> 64)))
+#    define pext(b, m) (_pext_u64(uint64_t(b), uint64_t(m)) ^ (uint64_t(m >> 64) ? (_pext_u64(uint64_t(b >> 64), uint64_t(m >> 64)) << popcount(PieceSet(uint64_t(m)))) : 0ULL))
 #  else
 #    define pext(b, m) _pext_u64(b, m)
 #  endif

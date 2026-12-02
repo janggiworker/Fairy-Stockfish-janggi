@@ -380,9 +380,160 @@ namespace {
 
 
   template<Color Us, GenType Type>
+  ExtMove* generate_janggi(const Position& pos, ExtMove* moveList) {
+
+    constexpr bool Checks = Type == QUIET_CHECKS;
+    const Square ksq = pos.count<KING>(Us) ? pos.square<KING>(Us) : SQ_NONE;
+    const Bitboard boardBB = pos.board_bb();
+    Bitboard target = 0;
+
+    if (Type != EVASIONS || !more_than_one(pos.checkers() & ~pos.non_sliding_riders()))
+    {
+        if constexpr (Type == EVASIONS)
+        {
+            const Bitboard ch = pos.checkers();
+            const Square checksq = lsb(ch);
+            if (ch & pos.non_sliding_riders())
+                target = ~pos.pieces(Us);
+            else if (LeaperAttacks[~Us][type_of(pos.piece_on(checksq))][checksq] & ksq)
+                target = ch;
+            else
+                target = between_bb(ksq, checksq);
+        }
+        else if constexpr (Type == NON_EVASIONS)
+            target = ~pos.pieces(Us);
+        else if constexpr (Type == CAPTURES)
+            target = pos.pieces(~Us);
+        else
+            target = ~pos.pieces();
+
+        target &= boardBB;
+
+        const Bitboard occ = pos.pieces();
+        const Bitboard diag = pos.diagonal_lines();
+        const Bitboard cannons = pos.pieces(JANGGI_CANNON);
+        const Bitboard occNoCannons = occ ^ cannons;
+
+        // 1. ROOK
+        {
+            Bitboard bb = pos.pieces(Us, ROOK);
+            const Bitboard t = Checks ? (target & pos.check_squares(ROOK)) : target;
+            while (bb)
+            {
+                const Square from = pop_lsb(bb);
+                Bitboard b = rider_attacks_bb<RIDER_ROOK_H>(from, occ)
+                           | rider_attacks_bb<RIDER_ROOK_V>(from, occ);
+                if (diag & from)
+                    b |= rider_attacks_bb<RIDER_BISHOP>(from, occ) & diag;
+                b &= t;
+                while (b)
+                    *moveList++ = make<NORMAL>(from, pop_lsb(b));
+            }
+        }
+        // 2. JANGGI_CANNON
+        {
+            Bitboard bb = pos.pieces(Us, JANGGI_CANNON);
+            const Bitboard t = (Checks ? (target & pos.check_squares(JANGGI_CANNON)) : target) & ~cannons;
+            while (bb)
+            {
+                const Square from = pop_lsb(bb);
+                const Bitboard otherCannons = cannons ^ from;
+                Bitboard b = rider_attacks_bb<RIDER_CANNON_H>(from, occ)
+                           | rider_attacks_bb<RIDER_CANNON_V>(from, occ);
+                if (otherCannons & (file_bb(from) | rank_bb(from)))
+                    b &= rider_attacks_bb<RIDER_CANNON_H>(from, occNoCannons)
+                       | rider_attacks_bb<RIDER_CANNON_V>(from, occNoCannons);
+                if (diag & from)
+                {
+                    Bitboard d = rider_attacks_bb<RIDER_CANNON_DIAG>(from, occ) & diag;
+                    if (d && (otherCannons & diag))
+                        d &= rider_attacks_bb<RIDER_CANNON_DIAG>(from, occNoCannons);
+                    b |= d;
+                }
+                b &= t;
+                while (b)
+                    *moveList++ = make<NORMAL>(from, pop_lsb(b));
+            }
+        }
+        // 3. SOLDIER
+        {
+            Bitboard bb = pos.pieces(Us, SOLDIER);
+            const Bitboard t = Checks ? (target & pos.check_squares(SOLDIER)) : target;
+            while (bb)
+            {
+                const Square from = pop_lsb(bb);
+                Bitboard b = LeaperAttacks[Us][SOLDIER][from];
+                if (diag & from)
+                    b |= LeaperAttacks[Us][PAWN][from] & diag;
+                b &= t;
+                while (b)
+                    *moveList++ = make<NORMAL>(from, pop_lsb(b));
+            }
+        }
+        // 4. HORSE
+        {
+            Bitboard bb = pos.pieces(Us, HORSE);
+            const Bitboard t = Checks ? (target & pos.check_squares(HORSE)) : target;
+            while (bb)
+            {
+                const Square from = pop_lsb(bb);
+                Bitboard b = rider_attacks_bb<RIDER_HORSE>(from, occ) & t;
+                while (b)
+                    *moveList++ = make<NORMAL>(from, pop_lsb(b));
+            }
+        }
+        // 5. JANGGI_ELEPHANT
+        {
+            Bitboard bb = pos.pieces(Us, JANGGI_ELEPHANT);
+            const Bitboard t = Checks ? (target & pos.check_squares(JANGGI_ELEPHANT)) : target;
+            while (bb)
+            {
+                const Square from = pop_lsb(bb);
+                Bitboard b = rider_attacks_bb<RIDER_JANGGI_ELEPHANT>(from, occ) & t;
+                while (b)
+                    *moveList++ = make<NORMAL>(from, pop_lsb(b));
+            }
+        }
+        // 6. WAZIR
+        if constexpr (!Checks)
+        {
+            Bitboard bb = pos.pieces(Us, WAZIR);
+            const Bitboard t = target & pos.board_bb(Us, WAZIR);
+            while (bb)
+            {
+                const Square from = pop_lsb(bb);
+                Bitboard b = LeaperAttacks[Us][WAZIR][from];
+                if (diag & from)
+                    b |= LeaperAttacks[Us][FERS][from] & diag;
+                b &= t;
+                while (b)
+                    *moveList++ = make<NORMAL>(from, pop_lsb(b));
+            }
+        }
+    }
+
+    if (ksq != SQ_NONE && (!Checks || (pos.blockers_for_king(~Us) & ksq)))
+    {
+        const Bitboard kingTarget = Type == EVASIONS ? (~pos.pieces(Us) & boardBB) : target;
+        Bitboard b = pos.attacks_from(Us, KING, ksq) & kingTarget;
+        while (b)
+            *moveList++ = make<NORMAL>(ksq, pop_lsb(b));
+
+        if constexpr (Type != CAPTURES && Type != QUIET_CHECKS)
+            if (pos.pass(Us))
+                *moveList++ = make<SPECIAL>(ksq, ksq);
+    }
+
+    return moveList;
+  }
+
+  template<Color Us, GenType Type>
   ExtMove* generate_all(const Position& pos, ExtMove* moveList) {
 
     static_assert(Type != LEGAL, "Unsupported type in generate_all()");
+
+    if (pos.pure_janggi())
+        return generate_janggi<Us, Type>(pos, moveList);
 
     constexpr bool Checks = Type == QUIET_CHECKS; // Reduce template instantiations
     const Square ksq = pos.count<KING>(Us) ? pos.square<KING>(Us) : SQ_NONE;

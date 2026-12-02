@@ -32,6 +32,21 @@ namespace Stockfish::Eval::NNUE {
     bool computed[2];
   };
 
+  struct alignas(CacheLineSize) FinnyEntry {
+    std::int16_t accumulation[TransformedFeatureDimensions];
+    std::int32_t psqtAccumulation[PSQTBuckets];
+    Bitboard occupied;
+    Bitboard janggiBB[8]; // [0..1]=byColor, [2..7]=ROOK,CANNON,SOLDIER,HORSE,ELEPHANT,WAZIR
+    std::uint8_t board[SQUARE_NB];
+    const Variant* variant;
+    std::uint64_t netGen;
+    Square ksq;
+  };
+
+  struct alignas(CacheLineSize) FinnyTable {
+    FinnyEntry entries[2][16];
+  };
+
 }  // namespace Stockfish::Eval::NNUE
 
 #endif // NNUE_ACCUMULATOR_H_INCLUDED

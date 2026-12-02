@@ -17,6 +17,7 @@
 */
 
 #include <cassert>
+#include <cstring>
 
 #include <algorithm> // For std::count
 #include "movegen.h"
@@ -38,6 +39,9 @@ ThreadPool Threads; // Global object
 
 Thread::Thread(size_t n) : idx(n), stdThread(&Thread::idle_loop, this) {
 
+  finnyTable = static_cast<Eval::NNUE::FinnyTable*>(
+      std_aligned_alloc(Eval::NNUE::CacheLineSize, sizeof(Eval::NNUE::FinnyTable)));
+  std::memset(finnyTable, 0, sizeof(Eval::NNUE::FinnyTable));
   wait_for_search_finished();
 }
 
@@ -52,6 +56,7 @@ Thread::~Thread() {
   exit = true;
   start_searching();
   stdThread.join();
+  std_aligned_free(finnyTable);
 }
 
 
@@ -64,6 +69,7 @@ void Thread::clear() {
   gateHistory.fill(0);
   lowPlyHistory.fill(0);
   captureHistory.fill(0);
+  if (finnyTable) std::memset(finnyTable, 0, sizeof(Eval::NNUE::FinnyTable));
 
   for (bool inCheck : { false, true })
       for (StatsType c : { NoCaptures, Captures })

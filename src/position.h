@@ -84,6 +84,7 @@ struct StateInfo {
   bool       pass;
   Move       move;
   int        repetition;
+  uint8_t    blockersComputed;
 
   // Used by NNUE
   Eval::NNUE::Accumulator accumulator;
@@ -165,6 +166,8 @@ public:
   bool free_drops() const;
   bool fast_attacks() const;
   bool fast_attacks2() const;
+  bool pure_janggi() const;
+  bool lazy_check_info_janggi() const;
   bool checking_permitted() const;
   bool drop_checks() const;
   bool must_capture() const;
@@ -268,6 +271,7 @@ public:
   Bitboard blockers_for_king(Color c) const;
   Bitboard check_squares(PieceType pt) const;
   Bitboard pinners(Color c) const;
+  Bitboard janggi_cannon_screens(Color c) const;
   Bitboard checked_pseudo_royals(Color c) const;
 
   // Attacks to/from a given square
@@ -356,6 +360,8 @@ private:
   void set_castling_right(Color c, Square rfrom);
   void set_state(StateInfo* si) const;
   void set_check_info(StateInfo* si) const;
+  void compute_janggi_blockers(Color c) const;
+  void compute_janggi_cannon_screens(Color c) const;
 
   // Other helpers
   void move_piece(Square from, Square to);
@@ -633,6 +639,16 @@ inline bool Position::fast_attacks() const {
 inline bool Position::fast_attacks2() const {
   assert(var != nullptr);
   return var->fastAttacks2;
+}
+
+inline bool Position::pure_janggi() const {
+  assert(var != nullptr);
+  return var->pureJanggi;
+}
+
+inline bool Position::lazy_check_info_janggi() const {
+  assert(var != nullptr);
+  return var->lazyCheckInfoJanggi;
 }
 
 inline bool Position::drop_checks() const {
@@ -1275,36 +1291,97 @@ inline Square Position::castling_rook_square(CastlingRights cr) const {
 }
 
 inline Bitboard Position::attacks_from(Color c, PieceType pt, Square s) const {
+  if (var->pureJanggi)
+  {
+      const Bitboard occ = byTypeBB[ALL_PIECES];
+      const Bitboard diag = var->diagonalLines;
+      switch (pt)
+      {
+      case ROOK:
+      {
+          Bitboard b = rider_attacks_bb<RIDER_ROOK_H>(s, occ)
+                     | rider_attacks_bb<RIDER_ROOK_V>(s, occ);
+          if (diag & s)
+              b |= rider_attacks_bb<RIDER_BISHOP>(s, occ) & diag;
+          return b & var->boardBB;
+      }
+      case JANGGI_CANNON:
+      {
+          const Bitboard cannons = byTypeBB[JANGGI_CANNON];
+          const Bitboard otherCannons = cannons ^ s;
+          Bitboard b = (rider_attacks_bb<RIDER_CANNON_H>(s, occ)
+                      | rider_attacks_bb<RIDER_CANNON_V>(s, occ)) & ~cannons;
+          if (otherCannons & (file_bb(s) | rank_bb(s)))
+              b &= rider_attacks_bb<RIDER_CANNON_H>(s, occ ^ cannons)
+                 | rider_attacks_bb<RIDER_CANNON_V>(s, occ ^ cannons);
+          if (diag & s)
+          {
+              Bitboard d = rider_attacks_bb<RIDER_CANNON_DIAG>(s, occ) & ~cannons & diag;
+              if (d && (otherCannons & diag))
+                  d &= rider_attacks_bb<RIDER_CANNON_DIAG>(s, occ ^ cannons);
+              b |= d;
+          }
+          return b & var->boardBB;
+      }
+      case SOLDIER:
+      {
+          Bitboard b = LeaperAttacks[c][SOLDIER][s];
+          if (diag & s)
+              b |= LeaperAttacks[c][PAWN][s] & diag;
+          return b & var->boardBB;
+      }
+      case HORSE:
+          return rider_attacks_bb<RIDER_HORSE>(s, occ) & var->boardBB;
+      case JANGGI_ELEPHANT:
+          return rider_attacks_bb<RIDER_JANGGI_ELEPHANT>(s, occ) & var->boardBB;
+      case WAZIR:
+      case KING:
+      {
+          Bitboard b = LeaperAttacks[c][WAZIR][s];
+          if (diag & s)
+              b |= LeaperAttacks[c][FERS][s] & diag;
+          return b & var->mobilityRegion[c][KING];
+      }
+      default:
+          return Bitboard(0);
+      }
+  }
+
   if (var->fastAttacks || var->fastAttacks2)
       return attacks_bb(c, pt, s, byTypeBB[ALL_PIECES]) & board_bb();
 
   PieceType movePt = pt == KING ? king_type() : pt;
   Bitboard b = attacks_bb(c, movePt, s, byTypeBB[ALL_PIECES]);
-  // Xiangqi soldier
   if (pt == SOLDIER && !(promoted_soldiers(c) & s))
       b &= file_bb(file_of(s));
-  // Janggi cannon restrictions
   if (pt == JANGGI_CANNON)
   {
-      b &= ~pieces(pt);
-      b &= attacks_bb(c, pt, s, pieces() ^ pieces(pt));
+      Bitboard cannons = pieces(pt);
+      b &= ~cannons;
+      if ((cannons ^ s) & (file_bb(s) | rank_bb(s)))
+          b &= attacks_bb(c, pt, s, pieces() ^ cannons);
   }
-  // Janggi palace moves
   if (diagonal_lines() & s)
   {
       PieceType diagType = movePt == WAZIR ? FERS : movePt == SOLDIER ? PAWN : movePt == ROOK ? BISHOP : NO_PIECE_TYPE;
       if (diagType)
           b |= attacks_bb(c, diagType, s, pieces()) & diagonal_lines();
       else if (movePt == JANGGI_CANNON)
-          b |=  rider_attacks_bb<RIDER_CANNON_DIAG>(s, pieces())
-              & rider_attacks_bb<RIDER_CANNON_DIAG>(s, pieces() ^ pieces(pt))
-              & ~pieces(pt)
-              & diagonal_lines();
+      {
+          Bitboard cannons = pieces(pt);
+          Bitboard d = rider_attacks_bb<RIDER_CANNON_DIAG>(s, pieces()) & ~cannons & diagonal_lines();
+          if (d && ((cannons ^ s) & diagonal_lines()))
+              d &= rider_attacks_bb<RIDER_CANNON_DIAG>(s, pieces() ^ cannons);
+          b |= d;
+      }
   }
   return b & board_bb(c, pt);
 }
 
 inline Bitboard Position::moves_from(Color c, PieceType pt, Square s) const {
+  if (var->pureJanggi)
+      return attacks_from(c, pt, s);
+
   if (var->fastAttacks || var->fastAttacks2)
       return moves_bb(c, pt, s, byTypeBB[ALL_PIECES]) & board_bb();
 
@@ -1354,14 +1431,42 @@ inline Bitboard Position::checkers() const {
 }
 
 inline Bitboard Position::blockers_for_king(Color c) const {
+  if (var->lazyCheckInfoJanggi && !(st->blockersComputed & (1u << c)))
+      compute_janggi_blockers(c);
   return st->blockersForKing[c];
 }
 
 inline Bitboard Position::pinners(Color c) const {
+  if (var->lazyCheckInfoJanggi && !(st->blockersComputed & (1u << ~c)))
+      compute_janggi_blockers(~c);
   return st->pinners[c];
 }
 
+inline Bitboard Position::janggi_cannon_screens(Color c) const {
+  if (var->lazyCheckInfoJanggi && !(st->blockersComputed & (4u << c)))
+      compute_janggi_cannon_screens(c);
+  return st->janggiCannonScreenSquares[c];
+}
+
 inline Bitboard Position::check_squares(PieceType pt) const {
+  if (var->lazyCheckInfoJanggi)
+  {
+      if (!count<KING>(~sideToMove))
+          return Bitboard(0);
+      const Square ksq = square<KING>(~sideToMove);
+      const Bitboard diag = var->diagonalLines;
+      switch (pt)
+      {
+      case ROOK:
+      case JANGGI_CANNON:   return PseudoAttacks[WHITE][ROOK][ksq] | (PseudoAttacks[WHITE][BISHOP][ksq] & diag);
+      case SOLDIER:         return PseudoAttacks[~sideToMove][SOLDIER][ksq] | (PseudoAttacks[~sideToMove][PAWN][ksq] & diag);
+      case HORSE:           return PseudoAttacks[~sideToMove][HORSE][ksq];
+      case JANGGI_ELEPHANT: return PseudoAttacks[~sideToMove][JANGGI_ELEPHANT][ksq];
+      case WAZIR:
+      case KING:            return PseudoAttacks[~sideToMove][WAZIR][ksq] | (PseudoAttacks[WHITE][FERS][ksq] & diag);
+      default:              return Bitboard(0);
+      }
+  }
   return st->checkSquares[pt];
 }
 

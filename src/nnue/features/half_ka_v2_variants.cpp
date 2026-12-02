@@ -72,6 +72,75 @@ namespace Stockfish::Eval::NNUE::Features {
 
   }
 
+  void HalfKAv2Variants::append_diff_indices(
+    const Position& pos,
+    Color perspective,
+    Bitboard prevOccupied,
+    Bitboard* prevJanggiBB,
+    std::uint8_t* prevBoard,
+    ValueListInserter<IndexType> removed,
+    ValueListInserter<IndexType> added
+  ) {
+    static_assert(PIECE_NB <= 256, "Piece enum must fit in uint8_t");
+    const Square oriented_ksq = orient(perspective, pos.nnue_king_square(perspective), pos);
+
+    if (pos.pure_janggi())
+    {
+      const Bitboard cur0 = pos.pieces(WHITE);
+      const Bitboard cur1 = pos.pieces(BLACK);
+      const Bitboard cur2 = pos.pieces(ROOK);
+      const Bitboard cur3 = pos.pieces(JANGGI_CANNON);
+      const Bitboard cur4 = pos.pieces(SOLDIER);
+      const Bitboard cur5 = pos.pieces(HORSE);
+      const Bitboard cur6 = pos.pieces(JANGGI_ELEPHANT);
+      const Bitboard cur7 = pos.pieces(WAZIR);
+
+      Bitboard changed =  (prevJanggiBB[0] ^ cur0) | (prevJanggiBB[1] ^ cur1)
+                        | (prevJanggiBB[2] ^ cur2) | (prevJanggiBB[3] ^ cur3)
+                        | (prevJanggiBB[4] ^ cur4) | (prevJanggiBB[5] ^ cur5)
+                        | (prevJanggiBB[6] ^ cur6) | (prevJanggiBB[7] ^ cur7);
+
+      prevJanggiBB[0] = cur0; prevJanggiBB[1] = cur1;
+      prevJanggiBB[2] = cur2; prevJanggiBB[3] = cur3;
+      prevJanggiBB[4] = cur4; prevJanggiBB[5] = cur5;
+      prevJanggiBB[6] = cur6; prevJanggiBB[7] = cur7;
+
+      const Bitboard currOccupied = cur0 | cur1;
+      while (changed)
+      {
+        const Square s = pop_lsb(changed);
+        const Piece prevPc = (prevOccupied & s) ? Piece(prevBoard[s]) : NO_PIECE;
+        const Piece currPc = (currOccupied & s) ? pos.piece_on(s) : NO_PIECE;
+        if (prevPc != currPc)
+        {
+          if (prevPc != NO_PIECE)
+            removed.push_back(make_index(perspective, s, prevPc, oriented_ksq, pos));
+          if (currPc != NO_PIECE)
+            added.push_back(make_index(perspective, s, currPc, oriented_ksq, pos));
+          prevBoard[s] = static_cast<std::uint8_t>(currPc);
+        }
+      }
+      return;
+    }
+
+    Bitboard currOccupied = pos.pieces(WHITE) | pos.pieces(BLACK);
+    Bitboard all = prevOccupied | currOccupied;
+    while (all)
+    {
+      Square s = pop_lsb(all);
+      Piece prevPc = (prevOccupied & s) ? Piece(prevBoard[s]) : NO_PIECE;
+      Piece currPc = (currOccupied & s) ? pos.piece_on(s) : NO_PIECE;
+      if (prevPc != currPc)
+      {
+        if (prevPc != NO_PIECE)
+          removed.push_back(make_index(perspective, s, prevPc, oriented_ksq, pos));
+        if (currPc != NO_PIECE)
+          added.push_back(make_index(perspective, s, currPc, oriented_ksq, pos));
+        prevBoard[s] = static_cast<std::uint8_t>(currPc);
+      }
+    }
+  }
+
   // append_changed_indices() : get a list of indices for recently changed features
 
   void HalfKAv2Variants::append_changed_indices(

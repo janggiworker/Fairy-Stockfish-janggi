@@ -70,6 +70,15 @@ namespace Stockfish::Eval::NNUE::Features {
       Color perspective,
       ValueListInserter<IndexType> active);
 
+    static void append_diff_indices(
+      const Position& pos,
+      Color perspective,
+      Bitboard prevOccupied,
+      Bitboard* prevJanggiBB,
+      std::uint8_t* prevBoard,
+      ValueListInserter<IndexType> removed,
+      ValueListInserter<IndexType> added);
+
     // Get a list of indices for recently changed features
     static void append_changed_indices(
       Square ksq,

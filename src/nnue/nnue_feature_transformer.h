@@ -194,8 +194,13 @@ namespace Stockfish::Eval::NNUE {
     static constexpr std::size_t BufferSize =
         OutputDimensions * sizeof(OutputType);
 
-    // Hash value embedded in the evaluation file
+    // Hash value embedded in the evaluation file (v20 SCReLU QA=255)
     static constexpr std::uint32_t get_hash_value() {
+      return FeatureSet::HashValue ^ OutputDimensions ^ ScreluHashSalt;
+    }
+
+    // Legacy hash value (v19 CReLU QA=127)
+    static constexpr std::uint32_t get_hash_value_v19() {
       return FeatureSet::HashValue ^ OutputDimensions;
     }
 
@@ -228,7 +233,8 @@ namespace Stockfish::Eval::NNUE {
       return !stream.fail();
     }
 
-    // Convert input features
+    // Convert input features (IsScrelu=true: v20 QA=255 SCReLU; IsScrelu=false: v19 QA=127 CReLU)
+    template <bool IsScrelu = true>
     std::int32_t transform(const Position& pos, OutputType* output, int bucket) const {
       update_accumulator(pos, WHITE);
       update_accumulator(pos, BLACK);
@@ -249,6 +255,7 @@ namespace Stockfish::Eval::NNUE {
       static_assert(HalfDimensions % (SimdWidth * 2) == 0);
       const __m512i Control = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
       const __m512i Zero = _mm512_setzero_si512();
+      [[maybe_unused]] const __m512i One = _mm512_set1_epi16(InputQA);
 
       for (IndexType p = 0; p < 2; ++p)
       {
@@ -260,18 +267,31 @@ namespace Stockfish::Eval::NNUE {
                                               (accumulation[perspectives[p]])[j * 2 + 0]);
               __m512i sum1 = _mm512_load_si512(&reinterpret_cast<const __m512i*>
                                               (accumulation[perspectives[p]])[j * 2 + 1]);
-
-              _mm512_store_si512(&out[j], _mm512_permutexvar_epi64(Control,
-                                 _mm512_max_epi8(_mm512_packs_epi16(sum0, sum1), Zero)));
+              if constexpr (IsScrelu)
+              {
+                  sum0 = _mm512_min_epi16(_mm512_max_epi16(sum0, Zero), One);
+                  sum1 = _mm512_min_epi16(_mm512_max_epi16(sum1, Zero), One);
+                  sum0 = _mm512_srli_epi16(_mm512_mullo_epi16(sum0, sum0), 9);
+                  sum1 = _mm512_srli_epi16(_mm512_mullo_epi16(sum1, sum1), 9);
+                  _mm512_store_si512(&out[j], _mm512_permutexvar_epi64(Control,
+                                     _mm512_packus_epi16(sum0, sum1)));
+              }
+              else
+              {
+                  _mm512_store_si512(&out[j], _mm512_permutexvar_epi64(Control,
+                                     _mm512_max_epi8(_mm512_packs_epi16(sum0, sum1), Zero)));
+              }
           }
       }
       return psqt;
 
   #elif defined(USE_AVX2)
 
+      // Zero-permute AVX2 output: AffineTransformSparseInput<..., PrePermuteAvx2=true>
+      // pre-permutes L1 weights at load time, saving 32 cross-lane permute4x64 instructions per eval!
       constexpr IndexType NumChunks = HalfDimensions / SimdWidth;
-      constexpr int Control = 0b11011000;
       const __m256i Zero = _mm256_setzero_si256();
+      [[maybe_unused]] const __m256i One = _mm256_set1_epi16(InputQA);
 
       for (IndexType p = 0; p < 2; ++p)
       {
@@ -284,21 +304,28 @@ namespace Stockfish::Eval::NNUE {
               __m256i sum1 = _mm256_load_si256(&reinterpret_cast<const __m256i*>
                                               (accumulation[perspectives[p]])[j * 2 + 1]);
 
-              _mm256_store_si256(&out[j], _mm256_permute4x64_epi64(
-                                 _mm256_max_epi8(_mm256_packs_epi16(sum0, sum1), Zero), Control));
+              if constexpr (IsScrelu)
+              {
+                  sum0 = _mm256_min_epi16(_mm256_max_epi16(sum0, Zero), One);
+                  sum1 = _mm256_min_epi16(_mm256_max_epi16(sum1, Zero), One);
+                  sum0 = _mm256_srli_epi16(_mm256_mullo_epi16(sum0, sum0), 9);
+                  sum1 = _mm256_srli_epi16(_mm256_mullo_epi16(sum1, sum1), 9);
+                  _mm256_store_si256(&out[j], _mm256_packus_epi16(sum0, sum1));
+              }
+              else
+              {
+                  _mm256_store_si256(&out[j], _mm256_max_epi8(_mm256_packs_epi16(sum0, sum1), Zero));
+              }
           }
       }
       return psqt;
 
   #elif defined(USE_SSE2)
 
-      #ifdef USE_SSE41
       constexpr IndexType NumChunks = HalfDimensions / SimdWidth;
       const __m128i Zero = _mm_setzero_si128();
-      #else
-      constexpr IndexType NumChunks = HalfDimensions / SimdWidth;
-      const __m128i k0x80s = _mm_set1_epi8(-128);
-      #endif
+      [[maybe_unused]] const __m128i One = _mm_set1_epi16(InputQA);
+      [[maybe_unused]] const __m128i k0x80s = _mm_set1_epi8(-128);
 
       for (IndexType p = 0; p < 2; ++p)
       {
@@ -310,50 +337,24 @@ namespace Stockfish::Eval::NNUE {
                                            (accumulation[perspectives[p]])[j * 2 + 0]);
               __m128i sum1 = _mm_load_si128(&reinterpret_cast<const __m128i*>
                                            (accumulation[perspectives[p]])[j * 2 + 1]);
-              const __m128i packedbytes = _mm_packs_epi16(sum0, sum1);
 
-              #ifdef USE_SSE41
-              _mm_store_si128(&out[j], _mm_max_epi8(packedbytes, Zero));
-              #else
-              _mm_store_si128(&out[j], _mm_subs_epi8(_mm_adds_epi8(packedbytes, k0x80s), k0x80s));
-              #endif
-          }
-      }
-      return psqt;
-
-  #elif defined(USE_MMX)
-
-      constexpr IndexType NumChunks = HalfDimensions / SimdWidth;
-      const __m64 k0x80s = _mm_set1_pi8(-128);
-
-      for (IndexType p = 0; p < 2; ++p)
-      {
-          const IndexType offset = HalfDimensions * p;
-          auto out = reinterpret_cast<__m64*>(&output[offset]);
-          for (IndexType j = 0; j < NumChunks; ++j)
-          {
-              __m64 sum0 = *(&reinterpret_cast<const __m64*>(accumulation[perspectives[p]])[j * 2 + 0]);
-              __m64 sum1 = *(&reinterpret_cast<const __m64*>(accumulation[perspectives[p]])[j * 2 + 1]);
-              const __m64 packedbytes = _mm_packs_pi16(sum0, sum1);
-              out[j] = _mm_subs_pi8(_mm_adds_pi8(packedbytes, k0x80s), k0x80s);
-          }
-      }
-      _mm_empty();
-      return psqt;
-
-  #elif defined(USE_NEON)
-
-      constexpr IndexType NumChunks = HalfDimensions / (SimdWidth / 2);
-      const int8x8_t Zero = {0};
-
-      for (IndexType p = 0; p < 2; ++p)
-      {
-          const IndexType offset = HalfDimensions * p;
-          const auto out = reinterpret_cast<int8x8_t*>(&output[offset]);
-          for (IndexType j = 0; j < NumChunks; ++j)
-          {
-              int16x8_t sum = reinterpret_cast<const int16x8_t*>(accumulation[perspectives[p]])[j];
-              out[j] = vmax_s8(vqmovn_s16(sum), Zero);
+              if constexpr (IsScrelu)
+              {
+                  sum0 = _mm_min_epi16(_mm_max_epi16(sum0, Zero), One);
+                  sum1 = _mm_min_epi16(_mm_max_epi16(sum1, Zero), One);
+                  sum0 = _mm_srli_epi16(_mm_mullo_epi16(sum0, sum0), 9);
+                  sum1 = _mm_srli_epi16(_mm_mullo_epi16(sum1, sum1), 9);
+                  _mm_store_si128(&out[j], _mm_packus_epi16(sum0, sum1));
+              }
+              else
+              {
+                  const __m128i packedbytes = _mm_packs_epi16(sum0, sum1);
+                  #ifdef USE_SSE41
+                  _mm_store_si128(&out[j], _mm_max_epi8(packedbytes, Zero));
+                  #else
+                  _mm_store_si128(&out[j], _mm_subs_epi8(_mm_adds_epi8(packedbytes, k0x80s), k0x80s));
+                  #endif
+              }
           }
       }
       return psqt;
@@ -365,8 +366,16 @@ namespace Stockfish::Eval::NNUE {
           const IndexType offset = HalfDimensions * p;
           for (IndexType j = 0; j < HalfDimensions; ++j)
           {
-              BiasType sum = accumulation[perspectives[p]][j];
-              output[offset + j] = static_cast<OutputType>(std::max<int>(0, std::min<int>(127, sum)));
+              if constexpr (IsScrelu)
+              {
+                  const int clamped = std::max<int>(0, std::min<int>(InputQA, accumulation[perspectives[p]][j]));
+                  output[offset + j] = static_cast<OutputType>((clamped * clamped) >> 9);
+              }
+              else
+              {
+                  const int sum = accumulation[perspectives[p]][j];
+                  output[offset + j] = static_cast<OutputType>(std::max<int>(0, std::min<int>(127, sum)));
+              }
           }
       }
       return psqt;

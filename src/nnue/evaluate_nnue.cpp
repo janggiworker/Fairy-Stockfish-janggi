@@ -37,8 +37,10 @@ namespace Stockfish::Eval::NNUE {
   // Input feature converter
   std::unique_ptr<FeatureTransformer> featureTransformer;
 
-  // Evaluation function
+  // Evaluation function (v20 primary + v19 legacy dual-net support for exact same-engine testing)
   AlignedPtr<Network> network[LayerStacks];
+  AlignedPtr<NetworkV19> networkV19[LayerStacks];
+  bool isLegacyV19Net = false;
 
   // Evaluation function file name
   std::string fileName;
@@ -64,19 +66,19 @@ namespace Stockfish::Eval::NNUE {
 
   // Read evaluation function parameters
   template <typename T>
-  bool read_parameters(std::istream& stream, T& reference) {
+  bool read_parameters(std::istream& stream, T& reference, std::uint32_t expectedHash = T::get_hash_value()) {
 
     std::uint32_t header;
     header = read_little_endian<std::uint32_t>(stream);
-    if (!stream || header != T::get_hash_value()) return false;
+    if (!stream || header != expectedHash) return false;
     return reference.read_parameters(stream);
   }
 
   // Write evaluation function parameters
   template <typename T>
-  bool write_parameters(std::ostream& stream, const T& reference) {
+  bool write_parameters(std::ostream& stream, const T& reference, std::uint32_t headerHash = T::get_hash_value()) {
 
-    write_little_endian<std::uint32_t>(stream, T::get_hash_value());
+    write_little_endian<std::uint32_t>(stream, headerHash);
     return reference.write_parameters(stream);
   }
 
@@ -86,8 +88,10 @@ namespace Stockfish::Eval::NNUE {
   void initialize() {
 
     featureTransformer = std::make_unique<FeatureTransformer>();
-    for (std::size_t i = 0; i < LayerStacks; ++i)
+    for (std::size_t i = 0; i < LayerStacks; ++i) {
       Detail::initialize(network[i]);
+      Detail::initialize(networkV19[i]);
+    }
   }
 
   // Read network header
@@ -114,25 +118,41 @@ namespace Stockfish::Eval::NNUE {
     return !stream.fail();
   }
 
-  // Read network parameters
+  // Read network parameters (auto-detects v20 SCReLU 512-32-32 and v19 CReLU 512-16-32)
   bool read_parameters(std::istream& stream) {
 
     std::uint32_t hashValue;
     if (!read_header(stream, &hashValue, &netDescription)) return false;
-    if (hashValue != HashValue) return false;
-    if (!Detail::read_parameters(stream, *featureTransformer)) return false;
-    for (std::size_t i = 0; i < LayerStacks; ++i)
-      if (!Detail::read_parameters(stream, *(network[i]))) return false;
+    if (hashValue == HashValue) {
+      isLegacyV19Net = false;
+      if (!Detail::read_parameters(stream, *featureTransformer, FeatureTransformer::get_hash_value())) return false;
+      for (std::size_t i = 0; i < LayerStacks; ++i)
+        if (!Detail::read_parameters(stream, *(network[i]))) return false;
+    } else if (hashValue == HashValueV19) {
+      isLegacyV19Net = true;
+      if (!Detail::read_parameters(stream, *featureTransformer, FeatureTransformer::get_hash_value_v19())) return false;
+      for (std::size_t i = 0; i < LayerStacks; ++i)
+        if (!Detail::read_parameters(stream, *(networkV19[i]))) return false;
+    } else {
+      return false;
+    }
     return stream && stream.peek() == std::ios::traits_type::eof();
   }
 
   // Write network parameters
   bool write_parameters(std::ostream& stream) {
 
-    if (!write_header(stream, HashValue, netDescription)) return false;
-    if (!Detail::write_parameters(stream, *featureTransformer)) return false;
-    for (std::size_t i = 0; i < LayerStacks; ++i)
-      if (!Detail::write_parameters(stream, *(network[i]))) return false;
+    if (!isLegacyV19Net) {
+      if (!write_header(stream, HashValue, netDescription)) return false;
+      if (!Detail::write_parameters(stream, *featureTransformer, FeatureTransformer::get_hash_value())) return false;
+      for (std::size_t i = 0; i < LayerStacks; ++i)
+        if (!Detail::write_parameters(stream, *(network[i]))) return false;
+    } else {
+      if (!write_header(stream, HashValueV19, netDescription)) return false;
+      if (!Detail::write_parameters(stream, *featureTransformer, FeatureTransformer::get_hash_value_v19())) return false;
+      for (std::size_t i = 0; i < LayerStacks; ++i)
+        if (!Detail::write_parameters(stream, *(networkV19[i]))) return false;
+    }
     return (bool)stream;
   }
 
@@ -143,29 +163,35 @@ namespace Stockfish::Eval::NNUE {
     // overaligning stack variables with alignas() doesn't work correctly.
 
     constexpr uint64_t alignment = CacheLineSize;
+    constexpr std::size_t MaxNetBufferSize =
+        Network::BufferSize >= NetworkV19::BufferSize ? Network::BufferSize : NetworkV19::BufferSize;
 
 #if defined(ALIGNAS_ON_STACK_VARIABLES_BROKEN)
     TransformedFeatureType transformedFeaturesUnaligned[
       FeatureTransformer::BufferSize + alignment / sizeof(TransformedFeatureType)];
-    char bufferUnaligned[Network::BufferSize + alignment];
+    char bufferUnaligned[MaxNetBufferSize + alignment];
 
     auto* transformedFeatures = align_ptr_up<alignment>(&transformedFeaturesUnaligned[0]);
     auto* buffer = align_ptr_up<alignment>(&bufferUnaligned[0]);
 #else
     alignas(alignment)
       TransformedFeatureType transformedFeatures[FeatureTransformer::BufferSize];
-    alignas(alignment) char buffer[Network::BufferSize];
+    alignas(alignment) char buffer[MaxNetBufferSize];
 #endif
 
     ASSERT_ALIGNED(transformedFeatures, alignment);
     ASSERT_ALIGNED(buffer, alignment);
 
     const std::size_t bucket = std::min((pos.count<ALL_PIECES>() - 1) * 8 / currentNnueVariant->nnueMaxPieces, 7);
-    const auto psqt = featureTransformer->transform(pos, transformedFeatures, bucket);
-    const auto output = network[bucket]->propagate(transformedFeatures, buffer);
-
-    int materialist = psqt;
-    int positional  = output[0];
+    int materialist;
+    int positional;
+    if (__builtin_expect(!isLegacyV19Net, 1)) {
+      materialist = featureTransformer->transform<true>(pos, transformedFeatures, bucket);
+      positional  = network[bucket]->propagate(transformedFeatures, buffer)[0];
+    } else {
+      materialist = featureTransformer->transform<false>(pos, transformedFeatures, bucket);
+      positional  = networkV19[bucket]->propagate(transformedFeatures, buffer)[0];
+    }
 
     int delta_npm = abs(pos.non_pawn_material(WHITE) - pos.non_pawn_material(BLACK));
     int entertainment = (adjusted && delta_npm <= BishopValueMg - KnightValueMg ? 7 : 0);
@@ -193,17 +219,20 @@ namespace Stockfish::Eval::NNUE {
 
     constexpr uint64_t alignment = CacheLineSize;
 
+    constexpr std::size_t MaxNetBufferSize =
+        Network::BufferSize >= NetworkV19::BufferSize ? Network::BufferSize : NetworkV19::BufferSize;
+
 #if defined(ALIGNAS_ON_STACK_VARIABLES_BROKEN)
     TransformedFeatureType transformedFeaturesUnaligned[
       FeatureTransformer::BufferSize + alignment / sizeof(TransformedFeatureType)];
-    char bufferUnaligned[Network::BufferSize + alignment];
+    char bufferUnaligned[MaxNetBufferSize + alignment];
 
     auto* transformedFeatures = align_ptr_up<alignment>(&transformedFeaturesUnaligned[0]);
     auto* buffer = align_ptr_up<alignment>(&bufferUnaligned[0]);
 #else
     alignas(alignment)
       TransformedFeatureType transformedFeatures[FeatureTransformer::BufferSize];
-    alignas(alignment) char buffer[Network::BufferSize];
+    alignas(alignment) char buffer[MaxNetBufferSize];
 #endif
 
     ASSERT_ALIGNED(transformedFeatures, alignment);
@@ -212,11 +241,15 @@ namespace Stockfish::Eval::NNUE {
     NnueEvalTrace t{};
     t.correctBucket = std::min((pos.count<ALL_PIECES>() - 1) * 8 / currentNnueVariant->nnueMaxPieces, 7);
     for (std::size_t bucket = 0; bucket < LayerStacks; ++bucket) {
-      const auto psqt = featureTransformer->transform(pos, transformedFeatures, bucket);
-      const auto output = network[bucket]->propagate(transformedFeatures, buffer);
-
-      int materialist = psqt;
-      int positional  = output[0];
+      int materialist;
+      int positional;
+      if (!isLegacyV19Net) {
+        materialist = featureTransformer->transform<true>(pos, transformedFeatures, bucket);
+        positional  = network[bucket]->propagate(transformedFeatures, buffer)[0];
+      } else {
+        materialist = featureTransformer->transform<false>(pos, transformedFeatures, bucket);
+        positional  = networkV19[bucket]->propagate(transformedFeatures, buffer)[0];
+      }
 
       t.psqt[bucket] = static_cast<Value>( materialist / OutputScale );
       t.positional[bucket] = static_cast<Value>( positional / OutputScale );

@@ -141,15 +141,12 @@ namespace Stockfish::Eval::NNUE::Layers {
         acc = _mm512_dpbusd_epi32(acc, a2, b2);
         acc = _mm512_dpbusd_epi32(acc, a3, b3);
 #else
-        __m512i product0 = _mm512_maddubs_epi16(a0, b0);
-        __m512i product1 = _mm512_maddubs_epi16(a1, b1);
-        __m512i product2 = _mm512_maddubs_epi16(a2, b2);
-        __m512i product3 = _mm512_maddubs_epi16(a3, b3);
-        product0 = _mm512_adds_epi16(product0, product1);
-        product0 = _mm512_madd_epi16(product0, Ones512);
-        product2 = _mm512_adds_epi16(product2, product3);
-        product2 = _mm512_madd_epi16(product2, Ones512);
-        acc = _mm512_add_epi32(acc, _mm512_add_epi32(product0, product2));
+        __m512i product0 = _mm512_madd_epi16(_mm512_maddubs_epi16(a0, b0), Ones512);
+        __m512i product1 = _mm512_madd_epi16(_mm512_maddubs_epi16(a1, b1), Ones512);
+        __m512i product2 = _mm512_madd_epi16(_mm512_maddubs_epi16(a2, b2), Ones512);
+        __m512i product3 = _mm512_madd_epi16(_mm512_maddubs_epi16(a3, b3), Ones512);
+        acc = _mm512_add_epi32(acc, _mm512_add_epi32(_mm512_add_epi32(product0, product1),
+                                                     _mm512_add_epi32(product2, product3)));
 #endif
       };
 
@@ -166,7 +163,9 @@ namespace Stockfish::Eval::NNUE::Layers {
       };
 
       [[maybe_unused]] auto m256_add_dpbusd_epi32 = [=](__m256i& acc, __m256i a, __m256i b) {
-#if defined (USE_VNNI)
+#if defined (USE_AVXVNNI)
+        acc = _mm256_dpbusd_avx_epi32(acc, a, b);
+#elif defined (USE_VNNI)
         acc = _mm256_dpbusd_epi32(acc, a, b);
 #else
         __m256i product0 = _mm256_maddubs_epi16(a, b);
@@ -177,21 +176,24 @@ namespace Stockfish::Eval::NNUE::Layers {
 
       [[maybe_unused]] auto m256_add_dpbusd_epi32x4 = [=](__m256i& acc, __m256i a0, __m256i b0, __m256i a1, __m256i b1,
                                                                         __m256i a2, __m256i b2, __m256i a3, __m256i b3) {
-#if defined (USE_VNNI)
+#if defined (USE_AVXVNNI)
+        acc = _mm256_dpbusd_avx_epi32(acc, a0, b0);
+        acc = _mm256_dpbusd_avx_epi32(acc, a1, b1);
+        acc = _mm256_dpbusd_avx_epi32(acc, a2, b2);
+        acc = _mm256_dpbusd_avx_epi32(acc, a3, b3);
+#elif defined (USE_VNNI)
         acc = _mm256_dpbusd_epi32(acc, a0, b0);
         acc = _mm256_dpbusd_epi32(acc, a1, b1);
         acc = _mm256_dpbusd_epi32(acc, a2, b2);
         acc = _mm256_dpbusd_epi32(acc, a3, b3);
 #else
-        __m256i product0 = _mm256_maddubs_epi16(a0, b0);
-        __m256i product1 = _mm256_maddubs_epi16(a1, b1);
-        __m256i product2 = _mm256_maddubs_epi16(a2, b2);
-        __m256i product3 = _mm256_maddubs_epi16(a3, b3);
-        product0 = _mm256_adds_epi16(product0, product1);
-        product0 = _mm256_madd_epi16(product0, Ones256);
-        product2 = _mm256_adds_epi16(product2, product3);
-        product2 = _mm256_madd_epi16(product2, Ones256);
-        acc = _mm256_add_epi32(acc, _mm256_add_epi32(product0, product2));
+        // Widen each pair (max 2*127*127 = 32,258 <= 32,767) directly to int32 to prevent int16 saturation
+        __m256i product0 = _mm256_madd_epi16(_mm256_maddubs_epi16(a0, b0), Ones256);
+        __m256i product1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a1, b1), Ones256);
+        __m256i product2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a2, b2), Ones256);
+        __m256i product3 = _mm256_madd_epi16(_mm256_maddubs_epi16(a3, b3), Ones256);
+        acc = _mm256_add_epi32(acc, _mm256_add_epi32(_mm256_add_epi32(product0, product1),
+                                                     _mm256_add_epi32(product2, product3)));
 #endif
       };
 
@@ -214,15 +216,12 @@ namespace Stockfish::Eval::NNUE::Layers {
 
       [[maybe_unused]] auto m128_add_dpbusd_epi32x4 = [=](__m128i& acc, __m128i a0, __m128i b0, __m128i a1, __m128i b1,
                                                                         __m128i a2, __m128i b2, __m128i a3, __m128i b3) {
-        __m128i product0 = _mm_maddubs_epi16(a0, b0);
-        __m128i product1 = _mm_maddubs_epi16(a1, b1);
-        __m128i product2 = _mm_maddubs_epi16(a2, b2);
-        __m128i product3 = _mm_maddubs_epi16(a3, b3);
-        product0 = _mm_adds_epi16(product0, product1);
-        product0 = _mm_madd_epi16(product0, Ones128);
-        product2 = _mm_adds_epi16(product2, product3);
-        product2 = _mm_madd_epi16(product2, Ones128);
-        acc = _mm_add_epi32(acc, _mm_add_epi32(product0, product2));
+        __m128i product0 = _mm_madd_epi16(_mm_maddubs_epi16(a0, b0), Ones128);
+        __m128i product1 = _mm_madd_epi16(_mm_maddubs_epi16(a1, b1), Ones128);
+        __m128i product2 = _mm_madd_epi16(_mm_maddubs_epi16(a2, b2), Ones128);
+        __m128i product3 = _mm_madd_epi16(_mm_maddubs_epi16(a3, b3), Ones128);
+        acc = _mm_add_epi32(acc, _mm_add_epi32(_mm_add_epi32(product0, product1),
+                                               _mm_add_epi32(product2, product3)));
       };
 
 #endif

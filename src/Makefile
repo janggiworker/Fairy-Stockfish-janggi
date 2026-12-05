@@ -106,7 +106,7 @@ endif
 # explicitly check for the list of supported architectures (as listed with make help),
 # the user can override with `make ARCH=x86-32-vnni256 SUPPORTED_ARCH=true`
 ifeq ($(ARCH), $(filter $(ARCH), \
-                 x86-64-vnni512 x86-64-vnni256 x86-64-avx512 x86-64-bmi2 x86-64-avx2 \
+                 x86-64-vnni512 x86-64-vnni256 x86-64-avxvnni x86-64-avx512 x86-64-bmi2 x86-64-avx2 \
                  x86-64-sse41-popcnt x86-64-modern x86-64-ssse3 x86-64-sse3-popcnt \
                  x86-64 x86-32-sse41-popcnt x86-32-sse2 x86-32 ppc-64 ppc-32 e2k \
                  armv7 armv7-neon armv8 apple-silicon general-64 general-32))
@@ -131,6 +131,8 @@ avx2 = no
 avx512 = no
 vnni256 = no
 vnni512 = no
+avxvnni = no
+lto = no
 neon = no
 STRIP = strip
 
@@ -228,6 +230,17 @@ ifeq ($(findstring -vnni256,$(ARCH)),-vnni256)
 	avx2 = yes
 	pext = yes
 	vnni256 = yes
+endif
+
+ifeq ($(findstring -avxvnni,$(ARCH)),-avxvnni)
+	popcnt = yes
+	sse = yes
+	sse2 = yes
+	ssse3 = yes
+	sse41 = yes
+	avx2 = yes
+	pext = no
+	avxvnni = yes
 endif
 
 ifeq ($(findstring -vnni512,$(ARCH)),-vnni512)
@@ -593,6 +606,13 @@ ifeq ($(vnni512),yes)
 	endif
 endif
 
+ifeq ($(avxvnni),yes)
+	CXXFLAGS += -DUSE_AVXVNNI
+	ifeq ($(comp),$(filter $(comp),gcc clang mingw))
+		CXXFLAGS += -mbmi2 -mavxvnni
+	endif
+endif
+
 ifeq ($(sse41),yes)
 	CXXFLAGS += -DUSE_SSE41
 	ifeq ($(comp),$(filter $(comp),gcc clang mingw))
@@ -679,6 +699,9 @@ ifeq ($(debug), no)
 		CXXFLAGS += -flto
 		LDFLAGS += $(CXXFLAGS) -flto=jobserver
 	endif
+	else ifeq ($(lto),yes)
+		CXXFLAGS += -flto=auto
+		LDFLAGS += $(CXXFLAGS)
 	endif
 	endif
 endif

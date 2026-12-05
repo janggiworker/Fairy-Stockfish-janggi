@@ -27,9 +27,13 @@
 
 namespace Stockfish::Eval::NNUE {
 
-  // Hash value of evaluation function structure
+  // Hash value of v20 evaluation function structure (512x2 SCReLU(QA=255) -> 32 -> 32 -> 1)
   constexpr std::uint32_t HashValue =
       FeatureTransformer::get_hash_value() ^ Network::get_hash_value();
+
+  // Hash value of legacy v19 evaluation function structure (512x2 CReLU(QA=127) -> 16 -> 32 -> 1)
+  constexpr std::uint32_t HashValueV19 =
+      FeatureTransformer::get_hash_value_v19() ^ NetworkV19::get_hash_value();
 
   // Deleter for automating release of memory area
   template <typename T>

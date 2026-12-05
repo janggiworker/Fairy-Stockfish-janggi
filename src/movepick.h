@@ -111,6 +111,12 @@ typedef Stats<int16_t, 29952, 2 * PIECE_SLOTS, SQUARE_NB> PieceToHistory;
 /// PieceToHistory instead of ButterflyBoards.
 typedef Stats<PieceToHistory, NOT_USED, 2 * PIECE_SLOTS, SQUARE_NB> ContinuationHistory;
 
+constexpr int CORRECTION_HISTORY_SIZE  = 16384;
+constexpr int CORRECTION_HISTORY_LIMIT = 1024;
+
+/// CorrectionHistory stores static evaluation correction terms indexed by Zobrist hash
+typedef Stats<int16_t, CORRECTION_HISTORY_LIMIT, COLOR_NB, CORRECTION_HISTORY_SIZE> CorrectionHistory;
+
 /// Since continuation history grows quadratically with the number of piece types,
 /// we need to reserve a limited number of slots and map piece types to these slots
 /// in order to reduce memory consumption to a reasonable level.

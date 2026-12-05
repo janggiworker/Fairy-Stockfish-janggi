@@ -69,6 +69,10 @@ void Thread::clear() {
   gateHistory.fill(0);
   lowPlyHistory.fill(0);
   captureHistory.fill(0);
+  soldierCorrectionHistory.fill(0);
+  materialCorrectionHistory.fill(0);
+  palaceCorrectionHistory.fill(0);
+  contCorrectionHistory.fill(0);
   if (finnyTable) std::memset(finnyTable, 0, sizeof(Eval::NNUE::FinnyTable));
 
   for (bool inCheck : { false, true })

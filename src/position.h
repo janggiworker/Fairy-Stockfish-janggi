@@ -54,6 +54,7 @@ struct StateInfo {
   CheckCount checksRemaining[COLOR_NB];
   Bitboard epSquares;
   Square castlingKingSquare[COLOR_NB];
+  Key    palaceKey; // Placed in 8-byte alignment padding before 16B Bitboard: +0B StateInfo size!
   Bitboard wallSquares;
   Bitboard gatesBB[COLOR_NB];
 
@@ -317,7 +318,11 @@ public:
   Key key() const;
   Key key_after(Move m) const;
   Key material_key(EndgameEval e = EG_EVAL_CHESS) const;
+  Key raw_material_key() const;
   Key pawn_key() const;
+  Key soldier_key() const;
+  Key palace_key() const;
+  bool verify_corr_keys() const;
 
   // Other properties of the position
   Color side_to_move() const;
@@ -1485,6 +1490,18 @@ inline Key Position::key() const {
 
 inline Key Position::pawn_key() const {
   return st->pawnKey;
+}
+
+inline Key Position::raw_material_key() const {
+  return st->materialKey;
+}
+
+inline Key Position::soldier_key() const {
+  return st->pawnKey;
+}
+
+inline Key Position::palace_key() const {
+  return st->palaceKey;
 }
 
 inline Score Position::psq_score() const {

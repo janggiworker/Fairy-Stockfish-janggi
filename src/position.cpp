@@ -63,6 +63,33 @@ constexpr PieceSet JanggiPieceTypes = piece_set(ROOK) | piece_set(SOLDIER)
                                     | piece_set(JANGGI_CANNON) | piece_set(HORSE)
                                     | piece_set(JANGGI_ELEPHANT);
 
+constexpr uint64_t PalaceMinorTypesMask = (1ULL << KING) | (1ULL << WAZIR)
+                                        | (1ULL << JANGGI_ELEPHANT) | (1ULL << HORSE);
+
+inline void xor_janggi_corr_keys(StateInfo* si, Piece pc, Key z) {
+    const PieceType pt = type_of(pc);
+    si->pawnKey   ^= z & -Key(pt == SOLDIER);
+    si->palaceKey ^= z & -Key((PalaceMinorTypesMask >> pt) & 1ULL);
+}
+
+#ifdef VERIFY_CORR_KEYS
+std::atomic<uint64_t> g_verifiedCorrChecks{0};
+struct CorrVerifyReporter {
+    ~CorrVerifyReporter() {
+        std::cerr << "[VERIFY_CORR_KEYS] Total incremental hash verifications passed: "
+                  << g_verifiedCorrChecks.load() << std::endl;
+    }
+} g_corrVerifyReporter;
+
+inline void check_corr_keys_or_abort(const Position& pos, const char* where) {
+    if (!pos.verify_corr_keys()) {
+        std::cerr << "[VERIFY_CORR_KEYS] MISMATCH at " << where << " | FEN: " << pos.fen() << std::endl;
+        std::abort();
+    }
+    g_verifiedCorrChecks.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
+
 inline bool is_janggi_material_variant(const Position& pos) {
     return pos.material_counting() == JANGGI_MATERIAL
         && pos.piece_types() == JanggiPieceTypes;
@@ -284,6 +311,38 @@ void Position::init() {
 
 Key Position::material_key(EndgameEval e) const {
   return st->materialKey ^ Zobrist::endgame[e];
+}
+
+bool Position::verify_corr_keys() const {
+  Key expPawnSoldier = Zobrist::noPawns;
+  Key expPalace = 0;
+  Key expMaterial = 0;
+
+  for (Bitboard b = pieces(); b; )
+  {
+      Square s = pop_lsb(b);
+      Piece pc = piece_on(s);
+      if (!pc)
+          continue;
+      const PieceType pt = type_of(pc);
+      const Key z = Zobrist::psq[pc][s];
+      if (pt == PAWN || pt == SOLDIER)
+          expPawnSoldier ^= z;
+      if ((PalaceMinorTypesMask >> pt) & 1ULL)
+          expPalace ^= z;
+  }
+
+  for (Color c : {WHITE, BLACK})
+      for (PieceType pt = PAWN; pt <= KING; ++pt)
+      {
+          Piece pc = make_piece(c, pt);
+          for (int cnt = 0; cnt < pieceCount[pc]; ++cnt)
+              expMaterial ^= Zobrist::psq[pc][cnt];
+      }
+
+  return st->pawnKey == expPawnSoldier
+      && st->palaceKey == expPalace
+      && st->materialKey == expMaterial;
 }
 
 
@@ -606,6 +665,9 @@ Position& Position::set(const Variant* v, const string& fenStr, bool isChess960,
   thisThread = th;
   set_state(st);
 
+#ifdef VERIFY_CORR_KEYS
+  check_corr_keys_or_abort(*this, "Position::set");
+#endif
   assert(pos_is_ok());
 
   return *this;
@@ -741,7 +803,7 @@ void Position::set_check_info(StateInfo* si) const {
 
 void Position::set_state(StateInfo* si) const {
 
-  si->key = si->materialKey = 0;
+  si->key = si->materialKey = si->palaceKey = 0;
   si->pawnKey = Zobrist::noPawns;
   si->nonPawnMaterial[WHITE] = si->nonPawnMaterial[BLACK] = VALUE_ZERO;
   si->checkersBB = count<KING>(sideToMove) ? attackers_to(square<KING>(sideToMove), ~sideToMove) : Bitboard(0);
@@ -753,16 +815,21 @@ void Position::set_state(StateInfo* si) const {
   {
       Square s = pop_lsb(b);
       Piece pc = piece_on(s);
-      si->key ^= Zobrist::psq[pc][s];
+      const Key z = Zobrist::psq[pc][s];
+      si->key ^= z;
 
       if (!pc)
           si->key ^= Zobrist::wall[s];
 
-      else if (type_of(pc) == PAWN)
-          si->pawnKey ^= Zobrist::psq[pc][s];
+      else
+      {
+          xor_janggi_corr_keys(si, pc, z);
 
-      else if (type_of(pc) != KING)
-          si->nonPawnMaterial[color_of(pc)] += PieceValue[MG][pc];
+          if (type_of(pc) == PAWN)
+              si->pawnKey ^= z;
+          else if (type_of(pc) != KING)
+              si->nonPawnMaterial[color_of(pc)] += PieceValue[MG][pc];
+      }
   }
 
   for (Bitboard b = si->epSquares; b; )
@@ -2128,6 +2195,7 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
           const Piece captured = board[to];
           st->capturedPiece = captured;
 
+          Key pawnDelta = 0, palaceDelta = 0;
           if (captured)
           {
               st->nonPawnMaterial[them] -= PieceValue[MG][captured];
@@ -2146,14 +2214,24 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
               pieceCount[make_piece(them, ALL_PIECES)]--;
               psq -= PSQT::psq[captured][to];
 
-              k ^= Zobrist::psq[captured][to];
+              const Key capZ = Zobrist::psq[captured][to];
+              const PieceType capPt = type_of(captured);
+              k ^= capZ;
+              pawnDelta   ^= capZ & -Key(capPt == SOLDIER);
+              palaceDelta ^= capZ & -Key((PalaceMinorTypesMask >> capPt) & 1ULL);
               st->materialKey ^= Zobrist::psq[captured][pieceCount[captured]];
               st->rule50 = 0;
           }
           else if (Eval::useNNUE)
               dp.dirty_num = 1;
 
-          k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+          const Key moveZ = Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+          const PieceType movePt = type_of(pc);
+          k ^= moveZ;
+          pawnDelta   ^= moveZ & -Key(movePt == SOLDIER);
+          palaceDelta ^= moveZ & -Key((PalaceMinorTypesMask >> movePt) & 1ULL);
+          st->pawnKey   ^= pawnDelta;
+          st->palaceKey ^= palaceDelta;
 
           if (Eval::useNNUE)
           {
@@ -2199,6 +2277,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
           }
       }
 
+#ifdef VERIFY_CORR_KEYS
+      check_corr_keys_or_abort(*this, "do_move(lazyCheckInfoJanggi)");
+#endif
       assert(pos_is_ok());
       return;
   }
@@ -2256,7 +2337,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
       Square rfrom, rto;
       do_castling<true>(us, from, to, rfrom, rto);
 
-      k ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
+      const Key rookZ = Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
+      k ^= rookZ;
+      xor_janggi_corr_keys(st, captured, rookZ);
       captured = NO_PIECE;
   }
 
@@ -2318,7 +2401,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
           dp.handPiece[1] = NO_PIECE;
 
       // Update material hash key and prefetch access to materialTable
-      k ^= Zobrist::psq[captured][capsq];
+      const Key capZ = Zobrist::psq[captured][capsq];
+      k ^= capZ;
+      xor_janggi_corr_keys(st, captured, capZ);
       st->materialKey ^= Zobrist::psq[captured][pieceCount[captured]];
 #ifndef NO_THREADS
       if (thisThread)
@@ -2331,7 +2416,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
   // Update hash key
   if (type_of(m) == DROP)
   {
-      k ^= Zobrist::psq[pc][to];
+      const Key dropZ = Zobrist::psq[pc][to];
+      k ^= dropZ;
+      xor_janggi_corr_keys(st, pc, dropZ);
       // Free drops do not change the count in hand
       if (!free_drops())
       {
@@ -2345,7 +2432,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
   }
   else
   {
-      k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+      const Key moveZ = Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+      k ^= moveZ;
+      xor_janggi_corr_keys(st, pc, moveZ);
 
       // Reset rule 50 draw counter for irreversible moves
       // - irreversible pawn/piece promotions
@@ -2406,13 +2495,17 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
 
           // remove opponent's piece
           remove_piece(s);
-          k ^= Zobrist::psq[flipped][s];
+          const Key flipRemZ = Zobrist::psq[flipped][s];
+          k ^= flipRemZ;
+          xor_janggi_corr_keys(st, flipped, flipRemZ);
           st->materialKey ^= Zobrist::psq[flipped][pieceCount[flipped]];
           st->nonPawnMaterial[them] -= PieceValue[MG][flipped];
 
           // add our piece
           put_piece(resulting, s);
-          k ^= Zobrist::psq[resulting][s];
+          const Key flipAddZ = Zobrist::psq[resulting][s];
+          k ^= flipAddZ;
+          xor_janggi_corr_keys(st, resulting, flipAddZ);
           st->materialKey ^= Zobrist::psq[resulting][pieceCount[resulting]-1];
           st->nonPawnMaterial[us] += PieceValue[MG][resulting];
       }
@@ -2506,6 +2599,8 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
 
           // Update hash keys
           k ^= Zobrist::psq[pc][to] ^ Zobrist::psq[promotion][to];
+          xor_janggi_corr_keys(st, pc, Zobrist::psq[pc][to]);
+          xor_janggi_corr_keys(st, promotion, Zobrist::psq[promotion][to]);
           st->pawnKey ^= Zobrist::psq[pc][to];
           st->materialKey ^=  Zobrist::psq[promotion][pieceCount[promotion]-1]
                             ^ Zobrist::psq[pc][pieceCount[pc]];
@@ -2561,6 +2656,8 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
 
       // Update hash keys
       k ^= Zobrist::psq[pc][to] ^ Zobrist::psq[promotion][to];
+      xor_janggi_corr_keys(st, pc, Zobrist::psq[pc][to]);
+      xor_janggi_corr_keys(st, promotion, Zobrist::psq[promotion][to]);
       st->materialKey ^=  Zobrist::psq[promotion][pieceCount[promotion]-1]
                         ^ Zobrist::psq[pc][pieceCount[pc]];
 
@@ -2588,6 +2685,8 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
 
       // Update hash keys
       k ^= Zobrist::psq[pc][to] ^ Zobrist::psq[demotion][to];
+      xor_janggi_corr_keys(st, pc, Zobrist::psq[pc][to]);
+      xor_janggi_corr_keys(st, demotion, Zobrist::psq[demotion][to]);
       st->materialKey ^=  Zobrist::psq[demotion][pieceCount[demotion]-1]
                         ^ Zobrist::psq[pc][pieceCount[pc]];
 
@@ -2633,7 +2732,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
       remove_from_hand(gating_piece);
 
       st->gatesBB[us] ^= gate;
-      k ^= Zobrist::psq[gating_piece][gate];
+      const Key gateZ = Zobrist::psq[gating_piece][gate];
+      k ^= gateZ;
+      xor_janggi_corr_keys(st, gating_piece, gateZ);
       st->materialKey ^= Zobrist::psq[gating_piece][pieceCount[gating_piece] - 1];
       st->nonPawnMaterial[us] += PieceValue[MG][gating_piece];
   }
@@ -2718,7 +2819,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
           }
 
           // Update material hash key
-          k ^= Zobrist::psq[bpc][bsq];
+          const Key blastZ = Zobrist::psq[bpc][bsq];
+          k ^= blastZ;
+          xor_janggi_corr_keys(st, bpc, blastZ);
           st->materialKey ^= Zobrist::psq[bpc][pieceCount[bpc]];
           if (type_of(bpc) == PAWN)
               st->pawnKey ^= Zobrist::psq[bpc][bsq];
@@ -2804,6 +2907,9 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
       }
   }
 
+#ifdef VERIFY_CORR_KEYS
+  check_corr_keys_or_abort(*this, "do_move(generic)");
+#endif
   assert(pos_is_ok());
 }
 
@@ -2844,6 +2950,9 @@ void Position::undo_move(Move m) {
       }
       st = st->previous;
       --gamePly;
+#ifdef VERIFY_CORR_KEYS
+      check_corr_keys_or_abort(*this, "undo_move(lazyCheckInfoJanggi)");
+#endif
       assert(pos_is_ok());
       return;
   }
@@ -2974,6 +3083,9 @@ void Position::undo_move(Move m) {
   st = st->previous;
   --gamePly;
 
+#ifdef VERIFY_CORR_KEYS
+  check_corr_keys_or_abort(*this, "undo_move(generic)");
+#endif
   assert(pos_is_ok());
 }
 
@@ -3051,6 +3163,9 @@ void Position::do_null_move(StateInfo& newSt) {
 
   st->repetition = 0;
 
+#ifdef VERIFY_CORR_KEYS
+  check_corr_keys_or_abort(*this, "do_null_move");
+#endif
   assert(pos_is_ok());
 }
 

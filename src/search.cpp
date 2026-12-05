@@ -93,6 +93,61 @@ namespace {
     return VALUE_DRAW + Value(2 * (thisThread->nodes & 1) - 1);
   }
 
+  // Janggi specialized Correction History (SF 16/17 architecture adapted to Korean Janggi)
+  inline size_t corr_index(Key k) {
+    return size_t(k & (CORRECTION_HISTORY_SIZE - 1));
+  }
+
+  inline size_t cont_corr_index(const Thread* thisThread, const Stack* ss) {
+    const auto* base = reinterpret_cast<const PieceToHistory*>(&thisThread->continuationHistory[0][0][0][0]);
+    const uint64_t idx1 = uint64_t((ss-1)->continuationHistory - base);
+    const uint64_t idx2 = uint64_t((ss-2)->continuationHistory - base);
+    return size_t((((idx2 << 13) ^ idx1) * 0x9E3779B97F4A7C15ULL >> 50) & (CORRECTION_HISTORY_SIZE - 1));
+  }
+
+  int correction_value(const Thread* thisThread, const Position& pos, const Stack* ss) {
+    const Color us = pos.side_to_move();
+    const int scv = thisThread->soldierCorrectionHistory[us][corr_index(pos.soldier_key())];
+    const int mcv = thisThread->materialCorrectionHistory[us][corr_index(pos.raw_material_key())];
+    const int pcv = thisThread->palaceCorrectionHistory[us][corr_index(pos.palace_key())];
+
+    int cntcv = 0;
+    const Move m1 = (ss-1)->currentMove;
+    const Move m2 = (ss-2)->currentMove;
+    if (is_ok(m1) && is_ok(m2) && !is_pass(m1) && !is_pass(m2))
+        cntcv = thisThread->contCorrectionHistory[us][cont_corr_index(thisThread, ss)];
+
+    return 32 * scv
+         + 24 * mcv
+         + 28 * pcv
+         + 18 * cntcv;
+  }
+
+  Value adjust_eval(const Thread* thisThread, const Position& pos, const Stack* ss, Value rawEval) {
+    if (std::abs(rawEval) >= VALUE_KNOWN_WIN)
+        return rawEval;
+    const int cv = correction_value(thisThread, pos, ss);
+    const int delta = std::clamp(cv / 512, -200, 200);
+    return std::clamp(rawEval + delta, VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1);
+  }
+
+  void update_correction_history(Thread* thisThread, const Position& pos, const Stack* ss, Depth depth, Value bestValue) {
+    const int diff = int(bestValue - ss->staticEval);
+    const int bonus = std::clamp(diff * depth / 8, -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
+    if (bonus == 0)
+        return;
+
+    const Color us = pos.side_to_move();
+    thisThread->soldierCorrectionHistory[us][corr_index(pos.soldier_key())]       << bonus;
+    thisThread->materialCorrectionHistory[us][corr_index(pos.raw_material_key())] << bonus;
+    thisThread->palaceCorrectionHistory[us][corr_index(pos.palace_key())]         << bonus;
+
+    const Move m1 = (ss-1)->currentMove;
+    const Move m2 = (ss-2)->currentMove;
+    if (is_ok(m1) && is_ok(m2) && !is_pass(m1) && !is_pass(m2))
+        thisThread->contCorrectionHistory[us][cont_corr_index(thisThread, ss)] << bonus;
+  }
+
   // Skill structure is used to implement strength limit
   struct Skill {
     explicit Skill(int l) : level(l) {}
@@ -690,7 +745,7 @@ namespace {
     Key posKey;
     Move ttMove, move, excludedMove, bestMove;
     Depth extension, newDepth;
-    Value bestValue, value, ttValue, eval, maxValue, probCutBeta;
+    Value bestValue, value, ttValue, eval, rawEval, maxValue, probCutBeta;
     bool givesCheck, improving, didLMR, priorCapture;
     bool captureOrPromotion, doFullDepthSearch, moveCountPruning,
          ttCapture, singularQuietLMR;
@@ -878,16 +933,19 @@ namespace {
     if (ss->inCheck)
     {
         // Skip early pruning when in check
-        ss->staticEval = eval = VALUE_NONE;
+        ss->staticEval = rawEval = eval = VALUE_NONE;
+        ss->rawEval16 = int16_t(VALUE_NONE);
         improving = false;
         goto moves_loop;
     }
     else if (ss->ttHit)
     {
-        // Never assume anything about values stored in TT
-        ss->staticEval = eval = tte->eval();
-        if (eval == VALUE_NONE)
-            ss->staticEval = eval = evaluate(pos);
+        // Never assume anything about values stored in TT (TT always stores unadjusted rawEval)
+        rawEval = tte->eval();
+        if (rawEval == VALUE_NONE)
+            rawEval = evaluate(pos);
+        ss->rawEval16 = int16_t(rawEval);
+        ss->staticEval = eval = janggiHistory ? adjust_eval(thisThread, pos, ss, rawEval) : rawEval;
 
         // Randomize draw evaluation
         if (eval == VALUE_DRAW)
@@ -900,15 +958,13 @@ namespace {
     }
     else
     {
-        // In case of null move search use previous static eval with a different sign
-        // and addition of two tempos
-        if ((ss-1)->currentMove != MOVE_NULL)
-            ss->staticEval = eval = evaluate(pos);
-        else
-            ss->staticEval = eval = -(ss-1)->staticEval;
+        rawEval = (ss-1)->currentMove != MOVE_NULL ? evaluate(pos) : -Value((ss-1)->rawEval16);
+        ss->rawEval16 = int16_t(rawEval);
 
-        // Save static evaluation into transposition table
-        tte->save(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_NONE, MOVE_NONE, eval);
+        // Save unadjusted static evaluation into transposition table
+        tte->save(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_NONE, MOVE_NONE, rawEval);
+
+        ss->staticEval = eval = janggiHistory ? adjust_eval(thisThread, pos, ss, rawEval) : rawEval;
     }
 
     // Use static evaluation difference to improve quiet move ordering
@@ -1055,7 +1111,7 @@ namespace {
                        && ttValue != VALUE_NONE))
                         tte->save(posKey, value_to_tt(value, ss->ply), ttPv,
                             BOUND_LOWER,
-                            depth - 3, move, ss->staticEval);
+                            depth - 3, move, rawEval);
                     return value;
                 }
             }
@@ -1537,12 +1593,22 @@ moves_loop: // When in check, search starts from here
     else if (depth > 3)
         ss->ttPv = ss->ttPv && (ss+1)->ttPv;
 
+    if (   janggiHistory
+        && !excludedMove
+        && !ss->inCheck
+        && std::abs(bestValue) < VALUE_KNOWN_WIN
+        && std::abs(ss->staticEval) < VALUE_KNOWN_WIN
+        && !(bestMove && (pos.capture_or_promotion(bestMove) || is_pass(bestMove)))
+        && !(bestValue >= beta && bestValue <= ss->staticEval)
+        && !(!bestMove && bestValue >= ss->staticEval))
+        update_correction_history(thisThread, pos, ss, depth, bestValue);
+
     // Write gathered information in transposition table
     if (!excludedMove && !(rootNode && thisThread->pvIdx))
         tte->save(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
                   bestValue >= beta ? BOUND_LOWER :
                   PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER,
-                  depth, bestMove, ss->staticEval);
+                  depth, bestMove, rawEval);
 
     assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
 
@@ -1621,19 +1687,21 @@ moves_loop: // When in check, search starts from here
                             : (tte->bound() & BOUND_UPPER)))
         return ttValue;
 
-    // Evaluate the position statically
+    // Evaluate the position statically (official SF 16/17: qsearch uses unadjusted rawEval)
     if (ss->inCheck)
     {
         ss->staticEval = VALUE_NONE;
+        ss->rawEval16 = int16_t(VALUE_NONE);
         bestValue = futilityBase = -VALUE_INFINITE;
     }
     else
     {
         if (ss->ttHit)
         {
-            // Never assume anything about values stored in TT
+            // Never assume anything about values stored in TT (TT always stores unadjusted rawEval)
             if ((ss->staticEval = bestValue = tte->eval()) == VALUE_NONE)
                 ss->staticEval = bestValue = evaluate(pos);
+            ss->rawEval16 = int16_t(ss->staticEval);
 
             // Can ttValue be used as a better position evaluation?
             if (    ttValue != VALUE_NONE
@@ -1641,11 +1709,11 @@ moves_loop: // When in check, search starts from here
                 bestValue = ttValue;
         }
         else
-            // In case of null move search use previous static eval with a different sign
-            // and addition of two tempos
-            ss->staticEval = bestValue =
-            (ss-1)->currentMove != MOVE_NULL ? evaluate(pos)
-                                             : -(ss-1)->staticEval;
+        {
+            ss->staticEval = bestValue = (ss-1)->currentMove != MOVE_NULL
+                                       ? evaluate(pos) : -Value((ss-1)->rawEval16);
+            ss->rawEval16 = int16_t(ss->staticEval);
+        }
 
         // Stand pat. Return immediately if static value is at least beta
         if (bestValue >= beta)

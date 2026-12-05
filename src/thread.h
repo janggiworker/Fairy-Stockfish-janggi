@@ -75,6 +75,10 @@ public:
   LowPlyHistory lowPlyHistory;
   CapturePieceToHistory captureHistory;
   ContinuationHistory continuationHistory[2][2];
+  CorrectionHistory soldierCorrectionHistory;
+  CorrectionHistory materialCorrectionHistory;
+  CorrectionHistory palaceCorrectionHistory;
+  CorrectionHistory contCorrectionHistory;
   Score trend;
   Eval::NNUE::FinnyTable* finnyTable = nullptr;
 };
